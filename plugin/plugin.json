@@ -1,15 +1,15 @@
 {
   "name": "agy-codex",
   "displayName": "Agy-Codex-Studio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "SheepJumping",
   "homepage": "https://github.com/SheepJumping/Agy-Codex-Studio",
   "repository": "https://github.com/SheepJumping/Agy-Codex-Studio",
-  "description": "Agy-Codex-Studio: Antigravity as Brain and Codex CLI as Executor, with a live embedded visual studio, Relay & Official dual-provider profiles, independent git/test verification, and an automated review-rework loop.",
+  "description": "Agy-Codex-Studio: Antigravity as Brain and Codex CLI as Executor — zero-config universal compatibility, calm plain-language visual workbench, independent git/test verification, and automated review-rework loop.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "用 Agy-Codex-Studio 协同完成这个需求，先拆解任务并打开可视化工作台",
-    "打开 Agy-Codex-Studio 工作台，查看当前任务进度与双通道配置",
+    "打开 Agy-Codex-Studio 工作台，查看当前任务与进度",
     "把接下来的开发任务通过 Agy-Codex-Studio 交给 Codex 按步骤执行，每步由你严格审查验收"
   ]
 }

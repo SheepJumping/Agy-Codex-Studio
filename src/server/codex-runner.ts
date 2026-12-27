@@ -22,8 +22,40 @@ export interface ParsedCodexEvent {
   currentActivity?: string;
   lastMessage?: string;
   tokenUsage?: TokenUsage;
+  turnCompleted?: boolean;
   errorMessage?: string;
   timelineEvent?: TimelineEvent;
+}
+
+/**
+ * Parse Codex CLI rate-limit reset time from error strings such as:
+ * "You've hit your usage limit... try again at Dec 10th, 2026 1:26 AM" or "try again at 1:26 AM".
+ */
+export function parseRateLimitReset(errorText?: string): string | undefined {
+  if (!errorText || !/hit your usage limit|usage limit reached|rate limit/i.test(errorText)) {
+    return undefined;
+  }
+  if (!/hit your usage limit/i.test(errorText)) return undefined;
+  const match =
+    /\btry again at ([a-z]+ \d{1,2}(?:st|nd|rd|th)?, \d{4} \d{1,2}:\d{2} [ap]m|\d{1,2}:\d{2} [ap]m)\b/i.exec(
+      errorText,
+    )?.[1] ??
+    /\btry again at ([^\r\n]+?)\.?[ \t\r]*$/im.exec(errorText)?.[1] ??
+    '';
+
+  const clock = /^(\d{1,2}):(\d{2}) ([AP]M)$/i.exec(match.trim());
+  if (clock) {
+    const d = new Date();
+    const hour12 = Number(clock[1]) % 12;
+    const isPm = clock[3].toUpperCase() === 'PM';
+    d.setHours(hour12 + (isPm ? 12 : 0), Number(clock[2]), 0, 0);
+    return d.toISOString();
+  }
+  const parsed = Date.parse(match.replace(/(\d)(st|nd|rd|th),/i, '$1,'));
+  if (!Number.isNaN(parsed)) {
+    return new Date(parsed).toISOString();
+  }
+  return new Date(Date.now() + 60 * 60_000).toISOString();
 }
 
 function nowIso(): string {
@@ -128,6 +160,7 @@ export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
     return {
       currentActivity: 'Turn completed',
       tokenUsage,
+      turnCompleted: true,
       timelineEvent: {
         id: makeId('evt'),
         ts: nowIso(),
@@ -301,6 +334,83 @@ export interface ResolvedCodexCommand {
   display: string;
 }
 
+function findDesktopAppCodexBinary(): string | undefined {
+  if (process.platform === 'darwin') {
+    const macCandidates = [
+      '/Applications/Codex.app/Contents/Resources/codex',
+      '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+    ];
+    for (const candidate of macCandidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return undefined;
+  }
+
+  if (process.platform !== 'win32') return undefined;
+  const localAppData = process.env.LOCALAPPDATA;
+  if (!localAppData) return undefined;
+
+  const candidates: Array<{ file: string; mtimeMs: number }> = [];
+
+  // 1) OpenAI Codex Desktop installer copies: %LOCALAPPDATA%\OpenAI\Codex\bin\<id>\codex.exe
+  const binRoot = path.join(localAppData, 'OpenAI', 'Codex', 'bin');
+  try {
+    if (fs.existsSync(binRoot)) {
+      for (const entry of fs.readdirSync(binRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const exe = path.join(binRoot, entry.name, 'codex.exe');
+        try {
+          candidates.push({ file: exe, mtimeMs: fs.statSync(exe).mtimeMs });
+        } catch {
+          // Folder may be mid-update or hold another helper
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2) Microsoft Store package aliases: %LOCALAPPDATA%\Microsoft\WindowsApps\OpenAI.Codex_*\
+  const windowsApps = path.join(localAppData, 'Microsoft', 'WindowsApps');
+  try {
+    if (fs.existsSync(windowsApps)) {
+      for (const entry of fs.readdirSync(windowsApps, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !entry.name.startsWith('OpenAI.Codex_')) continue;
+        const familyDir = path.join(windowsApps, entry.name);
+        let links: string[] = [];
+        try {
+          links = fs.readdirSync(familyDir);
+        } catch {
+          continue;
+        }
+        for (const link of links) {
+          try {
+            let folder = fs.readlinkSync(path.join(familyDir, link));
+            while (
+              !path.basename(folder).startsWith('OpenAI.Codex_') &&
+              path.dirname(folder) !== folder
+            ) {
+              folder = path.dirname(folder);
+            }
+            if (path.basename(folder).startsWith('OpenAI.Codex_')) {
+              const exe = path.join(folder, 'app', 'resources', 'codex.exe');
+              candidates.push({ file: exe, mtimeMs: fs.statSync(exe).mtimeMs });
+            }
+          } catch {
+            // ignore non-links
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  if (candidates.length === 0) return undefined;
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0].file;
+}
+
 export function resolveCodexBinary(overrideBin?: string): ResolvedCodexCommand {
   const envBin = overrideBin || process.env.CODEX_BIN;
   if (envBin) {
@@ -324,7 +434,16 @@ export function resolveCodexBinary(overrideBin?: string): ResolvedCodexCommand {
         display: `node ${globalCodexJs}`,
       };
     }
+    const desktopExe = findDesktopAppCodexBinary();
+    if (desktopExe) {
+      return { command: desktopExe, baseArgs: [], display: desktopExe };
+    }
     return { command: 'codex.cmd', baseArgs: [], display: 'codex.cmd' };
+  }
+
+  const desktopBin = findDesktopAppCodexBinary();
+  if (desktopBin && !process.env.PATH?.split(':').some((dir) => fs.existsSync(path.join(dir, 'codex')))) {
+    return { command: desktopBin, baseArgs: [], display: desktopBin };
   }
 
   return { command: 'codex', baseArgs: [], display: 'codex' };
@@ -371,6 +490,7 @@ export interface DispatchOptions {
   sandboxMode: SandboxMode;
   profile: CodexConnectionProfile;
   model?: string;
+  reasoningEffort?: string;
   humanNote?: string;
 }
 
@@ -421,6 +541,7 @@ export class CodexRunner {
     sandboxMode: SandboxMode;
     profile: CodexConnectionProfile;
     model?: string;
+    reasoningEffort?: string;
     sessionId?: string;
     lastMessagePath: string;
     schemaPath: string;
@@ -446,6 +567,10 @@ export class CodexRunner {
         params.sessionId,
         '--json',
         '--skip-git-repo-check',
+        '-c',
+        `sandbox_mode="${params.sandboxMode}"`,
+        '-c',
+        'approval_policy="never"',
         '--output-last-message',
         params.lastMessagePath,
       );
@@ -454,6 +579,9 @@ export class CodexRunner {
       }
       if (params.model) {
         args.push('-m', params.model);
+      }
+      if (params.reasoningEffort) {
+        args.push('-c', `model_reasoning_effort="${params.reasoningEffort}"`);
       }
       args.push('-');
     } else {
@@ -464,6 +592,8 @@ export class CodexRunner {
         params.workspacePath,
         '--sandbox',
         params.sandboxMode,
+        '-c',
+        'approval_policy="never"',
         '--skip-git-repo-check',
         '--output-last-message',
         params.lastMessagePath,
@@ -476,6 +606,9 @@ export class CodexRunner {
       }
       if (params.model) {
         args.push('-m', params.model);
+      }
+      if (params.reasoningEffort) {
+        args.push('-c', `model_reasoning_effort="${params.reasoningEffort}"`);
       }
       args.push('-');
     }
@@ -494,7 +627,8 @@ export class CodexRunner {
     const effectiveMode: RoundMode =
       opts.mode === 'resume' && !task.codexSessionId ? 'initial' : opts.mode;
 
-    const effectiveModel = opts.model ?? opts.profile.model ?? mission.config.model;
+    const effectiveModel = opts.model ?? mission.config.model ?? opts.profile.model;
+    const effectiveEffort = opts.reasoningEffort ?? mission.config.reasoningEffort;
     const baseline = await captureGitBaseline(mission.workspacePath);
     const eventsFile = this.store.getRoundEventsPath(mission.id, task.index, roundNumber);
     const diffPatchFile = this.store.getRoundDiffPath(mission.id, task.index, roundNumber);
@@ -514,8 +648,10 @@ export class CodexRunner {
         status: 'starting',
         profileId: opts.profile.id,
         profileName: opts.profile.name,
+        providerName: opts.profile.providerName,
         providerType: opts.profile.providerType,
         model: effectiveModel,
+        reasoningEffort: effectiveEffort,
         sandboxMode: opts.sandboxMode,
         useOutputSchema: opts.profile.useOutputSchema,
         startedAt: nowIso(),
@@ -577,6 +713,7 @@ export class CodexRunner {
       profile: opts.profile,
       sandboxMode: opts.sandboxMode,
       model: effectiveModel,
+      reasoningEffort: effectiveEffort,
       mode: effectiveMode,
       prompt: opts.prompt,
       fallbackFreshPrompt: opts.fallbackFreshPrompt,
@@ -601,6 +738,7 @@ export class CodexRunner {
     profile: CodexConnectionProfile;
     sandboxMode: SandboxMode;
     model?: string;
+    reasoningEffort?: string;
     mode: RoundMode;
     prompt: string;
     fallbackFreshPrompt?: string;
@@ -621,6 +759,7 @@ export class CodexRunner {
       profile,
       sandboxMode,
       model,
+      reasoningEffort,
       mode,
       prompt,
       useOutputSchema,
@@ -634,6 +773,7 @@ export class CodexRunner {
       sandboxMode,
       profile,
       model,
+      reasoningEffort,
       sessionId: task.codexSessionId,
       lastMessagePath,
       schemaPath,
@@ -686,9 +826,42 @@ export class CodexRunner {
       }
       if (parsed.tokenUsage) {
         round.codexRun.tokenUsage = parsed.tokenUsage;
+        // Compute incremental tokens for resumed sessions when Codex reports cumulative thread usage
+        const priorRound = task.rounds
+          .slice(0, -1)
+          .reverse()
+          .find((r) => r.codexRun.tokenUsage);
+        const prev = mode === 'resume' ? priorRound?.codexRun.tokenUsage : undefined;
+        const currIn = parsed.tokenUsage.inputTokens ?? 0;
+        const prevIn = prev?.inputTokens ?? 0;
+        if (prev && currIn >= prevIn) {
+          const deltaIn = Math.max(0, currIn - prevIn);
+          const deltaCached = Math.max(
+            0,
+            (parsed.tokenUsage.cachedInputTokens ?? 0) - (prev.cachedInputTokens ?? 0),
+          );
+          const deltaOut = Math.max(
+            0,
+            (parsed.tokenUsage.outputTokens ?? 0) - (prev.outputTokens ?? 0),
+          );
+          round.codexRun.incrementalTokenUsage = {
+            inputTokens: deltaIn,
+            cachedInputTokens: deltaCached,
+            outputTokens: deltaOut,
+            totalTokens: deltaIn + deltaOut,
+          };
+        } else {
+          round.codexRun.incrementalTokenUsage = { ...parsed.tokenUsage };
+        }
       }
-      if (parsed.errorMessage) {
+      if (parsed.turnCompleted) {
+        // Clear transient reconnect errors once the turn actually completes cleanly
+        round.codexRun.error = undefined;
+        round.codexRun.limitedUntil = undefined;
+      } else if (parsed.errorMessage) {
         round.codexRun.error = parsed.errorMessage;
+        const resetAt = parseRateLimitReset(parsed.errorMessage);
+        if (resetAt) round.codexRun.limitedUntil = resetAt;
       }
       if (parsed.timelineEvent) {
         this.store.appendEvent(eventsFile, parsed.timelineEvent);
@@ -821,14 +994,25 @@ export class CodexRunner {
           round.codexRun.error ||
           stderrAccum.trim().slice(-1000) ||
           `Codex exited with code ${exitCode}`;
-        round.codexRun.currentActivity = `Failed (exit ${exitCode ?? 'err'})`;
+        const resetAt = parseRateLimitReset(round.codexRun.error);
+        if (resetAt) {
+          round.codexRun.limitedUntil = resetAt;
+          round.codexRun.currentActivity = 'Usage limit reached';
+        } else {
+          round.codexRun.currentActivity = `Failed (exit ${exitCode ?? 'err'})`;
+        }
         task.status = 'failed';
         mission.brainState = {
           phase: 'reviewing',
-          message: `Codex Round ${round.roundNumber} exited with error (${exitCode ?? 'spawn error'}). Brain inspecting.`,
+          message: resetAt
+            ? `Codex hit usage limit (resets around ${new Date(resetAt).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })}).`
+            : `Codex Round ${round.roundNumber} exited with error (${exitCode ?? 'spawn error'}). Brain inspecting.`,
           updatedAt: nowIso(),
         };
       } else {
+        // Succeeded cleanly: ensure no stale transient reconnect error lingers
+        round.codexRun.error = undefined;
+        round.codexRun.limitedUntil = undefined;
         round.codexRun.status = 'completed';
         round.codexRun.currentActivity = 'Completed — collecting Git evidence';
         task.status = 'verifying';

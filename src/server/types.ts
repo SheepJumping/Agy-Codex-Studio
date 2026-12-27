@@ -4,16 +4,57 @@ export type CodexProviderType = 'inherit' | 'relay' | 'official';
 
 export type ReworkStrategy = 'auto_resume' | 'always_fresh';
 
+export interface CodexProviderInfo {
+  key: string;
+  name: string;
+  baseUrl?: string;
+  wireApi?: string;
+  envKey?: string;
+}
+
+export interface CodexModelOption {
+  id: string;
+  displayName: string;
+  description?: string;
+  defaultReasoningEffort?: string;
+  source: 'live_api' | 'codex_cache' | 'codex_config';
+}
+
+export interface CodexDiscoveredEnvironment {
+  hasConfig: boolean;
+  hasAuthFile: boolean;
+  activeProviderKey?: string;
+  activeProviderName: string;
+  activeBaseUrl?: string;
+  activeModel?: string;
+  activeReasoningEffort?: string;
+  inferredProviderType: 'relay' | 'official';
+  providers: CodexProviderInfo[];
+  cliProfiles: string[];
+  cachedModels: CodexModelOption[];
+}
+
+export interface LiveModelFetchResult {
+  ok: boolean;
+  source: 'live_api' | 'codex_cache';
+  providerName: string;
+  baseUrl?: string;
+  latencyMs?: number;
+  models: CodexModelOption[];
+  message: string;
+}
+
 export interface CodexConnectionProfile {
   id: string;
   name: string;
+  providerName?: string;
   providerType: CodexProviderType;
   description?: string;
   /** Optional Codex CLI `-p <profile>` name (used on initial/fresh_retry exec) */
   codexCliProfile?: string;
   /** Optional isolated CODEX_HOME directory (cleanly separates official OAuth vs relay config) */
   codexHome?: string;
-  /** Optional model override (e.g. gpt-5.3-codex, o3) */
+  /** Optional model override (e.g. gpt-5.4, gpt-5.3-codex) */
   model?: string;
   /** Optional base URL override injected via OPENAI_BASE_URL */
   baseUrl?: string;
@@ -113,8 +154,10 @@ export interface CodexRunState {
   pid?: number;
   profileId?: string;
   profileName?: string;
+  providerName?: string;
   providerType?: CodexProviderType;
   model?: string;
+  reasoningEffort?: string;
   sandboxMode: SandboxMode;
   useOutputSchema?: boolean;
   fallbackTriggered?: string;
@@ -125,6 +168,8 @@ export interface CodexRunState {
   lastMessage?: string;
   structuredReport?: CodexStructuredReport;
   tokenUsage?: TokenUsage;
+  incrementalTokenUsage?: TokenUsage;
+  limitedUntil?: string;
   error?: string;
 }
 
@@ -212,6 +257,7 @@ export interface MissionConfig {
   sandboxMode: SandboxMode;
   profileId: string;
   model?: string;
+  reasoningEffort?: string;
   verificationCommands: string[];
 }
 
@@ -267,6 +313,7 @@ export interface DashboardSnapshot {
   serverTime: string;
   defaultProfileId: string;
   profiles: CodexConnectionProfile[];
+  codexEnv: CodexDiscoveredEnvironment;
   missions: MissionSummaryItem[];
   activeMission: MissionRecord | null;
   recentEvents: TimelineEvent[];

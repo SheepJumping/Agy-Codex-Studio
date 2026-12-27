@@ -17,6 +17,8 @@ let lastMsgFile = null;
 let cdDir = process.cwd();
 let cliProfile = null;
 let sandboxMode = null;
+let model = null;
+const configOverrides = [];
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--output-last-message' && args[i + 1]) {
@@ -25,6 +27,10 @@ for (let i = 0; i < args.length; i++) {
     cdDir = args[++i];
   } else if (args[i] === '-p' && args[i + 1]) {
     cliProfile = args[++i];
+  } else if (args[i] === '-m' && args[i + 1]) {
+    model = args[++i];
+  } else if (args[i] === '-c' && args[i + 1]) {
+    configOverrides.push(args[++i]);
   } else if ((args[i] === '--sandbox' || args[i] === '-s') && args[i + 1]) {
     sandboxMode = args[++i];
   }
@@ -45,7 +51,9 @@ fs.writeFileSync(
     resumeSessionId,
     hasOutputSchema,
     cliProfile,
+    model,
     sandboxMode,
+    configOverrides,
     codexHome: process.env.CODEX_HOME || null,
     baseUrl: process.env.OPENAI_BASE_URL || null,
   }),
@@ -69,6 +77,9 @@ const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 
 emit({ type: 'thread.started', thread_id: sessionId });
 emit({ type: 'turn.started' });
+if (prompt.includes('SIMULATE_RECONNECT_ERROR')) {
+  emit({ type: 'error', message: 'Reconnecting... transient transport drop' });
+}
 emit({
   type: 'item.completed',
   item: { type: 'reasoning', text: isResume ? 'Applying review fixes from Brain.' : 'Implementing initial version.' },

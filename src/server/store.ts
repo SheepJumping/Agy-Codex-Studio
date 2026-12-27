@@ -273,7 +273,11 @@ export class OrchestratorStore extends EventEmitter {
 
   buildDashboardSnapshot(
     missionId?: string,
-    profilesInfo?: { defaultProfileId: string; profiles: import('./types.js').CodexConnectionProfile[] },
+    profilesInfo?: {
+      defaultProfileId: string;
+      profiles: import('./types.js').CodexConnectionProfile[];
+      codexEnv?: import('./types.js').CodexDiscoveredEnvironment;
+    },
   ): DashboardSnapshot {
     const missions = this.listMissionSummaries();
     const activeMission =
@@ -300,6 +304,15 @@ export class OrchestratorStore extends EventEmitter {
       serverTime: nowIso(),
       defaultProfileId: profilesInfo?.defaultProfileId ?? 'relay-compat',
       profiles: profilesInfo?.profiles ?? [],
+      codexEnv: profilesInfo?.codexEnv ?? {
+        hasConfig: false,
+        hasAuthFile: false,
+        activeProviderName: '本机 Codex',
+        inferredProviderType: 'relay',
+        providers: [],
+        cliProfiles: [],
+        cachedModels: [],
+      },
       missions,
       activeMission,
       recentEvents,

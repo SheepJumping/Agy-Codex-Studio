@@ -7,7 +7,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   OrchestratorEngine,
+  inspectCodexEnvironment,
   parseCodexJsonLine,
+  parseRateLimitReset,
 } from '../dist/server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -378,6 +380,167 @@ test('Relay profile disables --output-schema, auto-falls back when resume fails,
     assert.equal(call3.hasOutputSchema, true);
     assert.equal(call3.cliProfile, 'plus');
     assert.equal(call3.codexHome, path.join(dataDir, 'official-home'));
+  } finally {
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('mission model overrides profile model and clearing both omits the Codex -m option', async () => {
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-model-'));
+
+  try {
+    const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+    const profiles = engine.setProfileModel('relay-compat', 'profile-model');
+    assert.equal(profiles.profiles.find((profile) => profile.id === 'relay-compat')?.model, 'profile-model');
+
+    const mission = engine.createMission({
+      title: 'Model selection test',
+      goal: 'Verify mission-level Codex model selection.',
+      workspacePath: workspaceDir,
+      tasks: [
+        {
+          title: 'Run with selected model',
+          description: 'FORCE_GOOD',
+          acceptanceCriteria: ['The selected model is passed to Codex CLI'],
+        },
+      ],
+    });
+    const task = mission.tasks[0];
+
+    const selected = engine.setModel({ missionId: mission.id, model: '  gpt-5.3-codex  ' });
+    assert.equal(selected.model, 'gpt-5.3-codex');
+    assert.equal(engine.store.getMission(mission.id)?.config.model, 'gpt-5.3-codex');
+    const reloadedEngine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+    assert.equal(reloadedEngine.store.getMission(mission.id)?.config.model, 'gpt-5.3-codex');
+    assert.equal(reloadedEngine.listProfiles().profiles.find((profile) => profile.id === 'relay-compat')?.model, 'profile-model');
+
+    await engine.dispatchCodex({ missionId: mission.id, taskId: task.id, instructions: 'FORCE_GOOD' });
+    await engine.waitForCodex(mission.id, task.id, 30);
+    let call = JSON.parse(fs.readFileSync(path.join(workspaceDir, '.git', 'mock-codex-last-call.json'), 'utf8'));
+    assert.equal(call.model, 'gpt-5.3-codex');
+
+    engine.setProfileModel('relay-compat', '   ');
+    const cleared = engine.setModel({ missionId: mission.id, model: '' });
+    assert.equal(cleared.model, undefined);
+    assert.equal(engine.store.getMission(mission.id)?.config.model, undefined);
+    assert.equal(engine.listProfiles().profiles.find((profile) => profile.id === 'relay-compat')?.model, undefined);
+
+    await engine.dispatchCodex({ missionId: mission.id, taskId: task.id, instructions: 'FORCE_GOOD' });
+    await engine.waitForCodex(mission.id, task.id, 30);
+    call = JSON.parse(fs.readFileSync(path.join(workspaceDir, '.git', 'mock-codex-last-call.json'), 'utf8'));
+    assert.equal(call.model, null);
+  } finally {
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('inspectCodexEnvironment discovers provider name, base_url, and cached models without exposing secrets', () => {
+  const fakeCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-home-'));
+  try {
+    fs.writeFileSync(
+      path.join(fakeCodexHome, 'config.toml'),
+      [
+        'model = "gpt-5.4-codex"',
+        'model_provider = "my_relay"',
+        '',
+        '[model_providers.my_relay]',
+        'name = "StarRelay Pro"',
+        'base_url = "https://api.starrelay.example/v1"',
+        'env_key = "STAR_RELAY_KEY"',
+        'api_key = "sk-should-never-be-exposed-1234567890"',
+        '',
+        '[profiles.fast]',
+        'model = "gpt-5.4-mini"',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(fakeCodexHome, 'models_cache.json'),
+      JSON.stringify({
+        models: [
+          { slug: 'gpt-5.4-codex', display_name: 'GPT-5.4 Codex', visibility: 'list' },
+          { slug: 'gpt-5.4', display_name: 'GPT-5.4', visibility: 'list' },
+          { slug: 'hidden-internal', display_name: 'Hidden', visibility: 'hide' },
+        ],
+      }),
+      'utf8',
+    );
+
+    const env = inspectCodexEnvironment(fakeCodexHome);
+    assert.equal(env.hasConfig, true);
+    assert.equal(env.activeProviderName, 'StarRelay Pro');
+    assert.equal(env.activeBaseUrl, 'https://api.starrelay.example/v1');
+    assert.equal(env.activeModel, 'gpt-5.4-codex');
+    assert.equal(env.inferredProviderType, 'relay');
+    assert.deepEqual(env.cliProfiles, ['fast']);
+    assert.equal(env.cachedModels.length, 2);
+    assert.ok(!JSON.stringify(env).includes('sk-should-never-be-exposed'));
+
+    // Also verify Official direct ChatGPT login + reasoning effort auto-detection
+    const officialHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-official-'));
+    try {
+      fs.writeFileSync(
+        path.join(officialHome, 'config.toml'),
+        'model = "gpt-5.4"\nmodel_reasoning_effort = "xhigh"\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(officialHome, 'auth.json'),
+        JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'never-expose' } }),
+        'utf8',
+      );
+      const offEnv = inspectCodexEnvironment(officialHome);
+      assert.equal(offEnv.inferredProviderType, 'official');
+      assert.equal(offEnv.activeProviderName, 'ChatGPT 官方直连');
+      assert.equal(offEnv.activeReasoningEffort, 'xhigh');
+      assert.ok(!JSON.stringify(offEnv).includes('never-expose'));
+    } finally {
+      fs.rmSync(officialHome, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(fakeCodexHome, { recursive: true, force: true });
+  }
+});
+
+test('parseRateLimitReset parses reset timestamps and transient reconnect error is cleared on turn.completed', async () => {
+  const fullReset = parseRateLimitReset("You've hit your usage limit. Please try again at Dec 10th, 2026 1:26 AM.");
+  assert.ok(fullReset && fullReset.startsWith('2026-12-'));
+  const clockReset = parseRateLimitReset("You've hit your usage limit. Try again at 11:45 PM");
+  assert.ok(clockReset && !Number.isNaN(Date.parse(clockReset)));
+  assert.equal(parseRateLimitReset('Normal syntax error'), undefined);
+
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-reconnect-'));
+  try {
+    const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+    const mission = engine.createMission({
+      title: 'Reconnect resilience test',
+      goal: 'Ensure transient reconnect error does not linger after turn.completed.',
+      workspacePath: workspaceDir,
+      tasks: [
+        {
+          title: 'Handle reconnect smoothly',
+          description: 'FORCE_GOOD SIMULATE_RECONNECT_ERROR',
+          acceptanceCriteria: ['No stale error on completed round'],
+        },
+      ],
+    });
+    const task = mission.tasks[0];
+    await engine.dispatchCodex({
+      missionId: mission.id,
+      taskId: task.id,
+      instructions: 'FORCE_GOOD SIMULATE_RECONNECT_ERROR',
+    });
+    const waited = await engine.waitForCodex(mission.id, task.id, 30);
+    assert.equal(waited.finished, true);
+    assert.equal(waited.codexRun?.status, 'completed');
+    assert.equal(waited.codexRun?.error, undefined);
+
+    const call = JSON.parse(fs.readFileSync(path.join(workspaceDir, '.git', 'mock-codex-last-call.json'), 'utf8'));
+    assert.ok(call.configOverrides.includes('approval_policy="never"'));
   } finally {
     fs.rmSync(workspaceDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });

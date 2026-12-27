@@ -70,6 +70,10 @@ test('MCP stdio server responds to initialize, tools/list (with MCP App metadata
     const appSnap = tools.find((t) => t.name === 'app_get_snapshot');
     assert.deepEqual(appSnap._meta?.ui?.visibility, ['app']);
 
+    assert.ok(tools.some((t) => t.name === 'set_codex_model'), 'set_codex_model must be model-visible');
+    const appSetModel = tools.find((t) => t.name === 'app_set_model');
+    assert.deepEqual(appSetModel?._meta?.ui?.visibility, ['app']);
+
     const resResp = await rpc(3, 'resources/read', { uri: 'ui://agy-codex/dashboard.html' });
     const content = resResp.result.contents[0];
     assert.equal(content.mimeType, 'text/html;profile=mcp-app');

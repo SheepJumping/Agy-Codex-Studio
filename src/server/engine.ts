@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { fetchLiveModelsForProfile, inspectCodexEnvironment } from './codex-discovery.js';
 import { CodexRunner } from './codex-runner.js';
 import { runVerificationCommand } from './git-evidence.js';
 import { ProfileManager } from './profiles.js';
@@ -39,6 +40,7 @@ export interface CreateMissionInput {
   sandboxMode?: SandboxMode;
   profileId?: string;
   model?: string;
+  reasoningEffort?: string;
   verificationCommands?: string[];
 }
 
@@ -102,6 +104,55 @@ export class OrchestratorEngine {
     return mission;
   }
 
+  setMissionModel(missionId: string, model?: string, reasoningEffort?: string): MissionRecord {
+    const mission = this.store.getMission(missionId);
+    if (!mission) throw new Error(`Mission not found: ${missionId}`);
+    if (model !== undefined) {
+      mission.config.model = model.trim() || undefined;
+    }
+    if (reasoningEffort !== undefined) {
+      mission.config.reasoningEffort = reasoningEffort.trim() || undefined;
+    }
+    this.store.saveMission(mission);
+    return mission;
+  }
+
+  setProfileModel(profileId: string, model?: string): ProfilesConfigFile {
+    return this.profiles.setProfileModel(profileId, model);
+  }
+
+  setModel(params: { missionId?: string; profileId?: string; model?: string; reasoningEffort?: string }): {
+    missionId?: string;
+    profileId: string;
+    model?: string;
+    reasoningEffort?: string;
+    profiles: ProfilesConfigFile;
+  } {
+    const hasModelArg = params.model !== undefined;
+    const model = params.model?.trim() || undefined;
+    const effort = params.reasoningEffort !== undefined ? params.reasoningEffort.trim() || undefined : undefined;
+    const mission = params.missionId
+      ? this.setMissionModel(
+          params.missionId,
+          hasModelArg ? params.model : undefined,
+          params.reasoningEffort !== undefined ? params.reasoningEffort : undefined,
+        )
+      : undefined;
+    const profileId = params.profileId ?? (!params.missionId ? this.profiles.getDefaultProfile().id : undefined);
+    const profiles =
+      profileId && hasModelArg
+        ? this.setProfileModel(profileId, model)
+        : this.profiles.list();
+    const selectedProfileId = profileId ?? mission!.config.profileId;
+    return {
+      missionId: mission?.id,
+      profileId: selectedProfileId,
+      model: mission ? mission.config.model : profiles.profiles.find((profile) => profile.id === selectedProfileId)?.model,
+      reasoningEffort: mission?.config.reasoningEffort ?? effort,
+      profiles,
+    };
+  }
+
   createMission(input: CreateMissionInput): MissionRecord {
     const ts = nowIso();
     const missionId = makeId('msn');
@@ -139,7 +190,8 @@ export class OrchestratorEngine {
         maxRoundsPerTask: Math.max(1, Math.min(10, input.maxRoundsPerTask ?? 3)),
         sandboxMode: input.sandboxMode ?? 'workspace-write',
         profileId: resolvedProfile.id,
-        model: input.model,
+        model: input.model?.trim() || undefined,
+        reasoningEffort: input.reasoningEffort?.trim() || undefined,
         verificationCommands: input.verificationCommands ?? [],
       },
       activeTaskId: tasks[0]?.id,
@@ -163,6 +215,7 @@ export class OrchestratorEngine {
     mode?: 'auto' | RoundMode;
     profileId?: string;
     model?: string;
+    reasoningEffort?: string;
     sandboxMode?: SandboxMode;
     humanNote?: string;
   }): Promise<{ mission: MissionRecord; task: TaskRecord; round: RoundRecord }> {
@@ -205,7 +258,8 @@ export class OrchestratorEngine {
       mode,
       profile,
       sandboxMode: params.sandboxMode ?? mission.config.sandboxMode,
-      model: params.model ?? mission.config.model,
+      model: params.model,
+      reasoningEffort: params.reasoningEffort,
       humanNote: params.humanNote,
     });
 
@@ -727,7 +781,39 @@ export class OrchestratorEngine {
 
   getDashboardSnapshot(missionId?: string): DashboardSnapshot {
     const profilesConfig = this.profiles.list();
-    return this.store.buildDashboardSnapshot(missionId, profilesConfig);
+    const activeMission =
+      (missionId ? this.store.getMission(missionId) : undefined) ??
+      this.store.getLatestMission();
+    const activeProfile = this.profiles.resolveProfile(activeMission?.config.profileId);
+    const codexEnv = inspectCodexEnvironment(activeProfile.codexHome);
+    return this.store.buildDashboardSnapshot(missionId, {
+      ...profilesConfig,
+      codexEnv,
+    });
+  }
+
+  inspectCodexEnv(codexHome?: string) {
+    return inspectCodexEnvironment(codexHome);
+  }
+
+  async fetchModels(params: {
+    profileId?: string;
+    baseUrl?: string;
+    codexHome?: string;
+    apiKeyEnv?: string;
+    providerName?: string;
+    providerType?: import('./types.js').CodexProviderType;
+  }) {
+    const baseProfile = this.profiles.resolveProfile(params.profileId);
+    const effectiveProfile: CodexConnectionProfile = {
+      ...baseProfile,
+      providerName: params.providerName?.trim() || baseProfile.providerName,
+      providerType: params.providerType ?? baseProfile.providerType,
+      codexHome: params.codexHome?.trim() || baseProfile.codexHome,
+      baseUrl: params.baseUrl?.trim() || baseProfile.baseUrl,
+      apiKeyEnv: params.apiKeyEnv?.trim() || baseProfile.apiKeyEnv,
+    };
+    return fetchLiveModelsForProfile(effectiveProfile, params.baseUrl);
   }
 
   getRoundDetail(

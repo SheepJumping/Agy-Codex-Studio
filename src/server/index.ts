@@ -13,7 +13,8 @@ import { OrchestratorEngine } from './engine.js';
 export { OrchestratorEngine } from './engine.js';
 export { OrchestratorStore } from './store.js';
 export { ProfileManager, BUILTIN_PROFILES } from './profiles.js';
-export { parseCodexJsonLine, resolveCodexBinary } from './codex-runner.js';
+export { parseCodexConfigToml, inspectCodexEnvironment, readCodexModelsCache } from './codex-discovery.js';
+export { parseCodexJsonLine, parseRateLimitReset, resolveCodexBinary } from './codex-runner.js';
 export { captureGitBaseline, collectGitEvidence, runVerificationCommand } from './git-evidence.js';
 import type {
   BrainPhase,
@@ -80,7 +81,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
   const server = new Server(
     {
       name: 'agy-codex-orchestrator',
-      version: '0.1.0',
+      version: '0.2.0',
     },
     {
       capabilities: {
@@ -185,7 +186,12 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             },
             model: {
               type: 'string',
-              description: 'Optional Codex model override (defaults to profile or user Codex config).',
+              description: 'Optional Codex model override (omit to follow local Codex / ChatGPT client default).',
+            },
+            reasoningEffort: {
+              type: 'string',
+              enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+              description: 'Optional Codex reasoning effort override (omit to follow local client default).',
             },
             verificationCommands: {
               type: 'array',
@@ -252,6 +258,10 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
               description: 'Optional Codex connection profile override for this dispatch (e.g. "relay-compat" or "official").',
             },
             model: { type: 'string' },
+            reasoningEffort: {
+              type: 'string',
+              enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+            },
             sandboxMode: {
               type: 'string',
               enum: ['read-only', 'workspace-write', 'danger-full-access'],
@@ -407,11 +417,16 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           properties: {
             id: { type: 'string' },
             name: { type: 'string' },
+            providerName: { type: 'string', description: 'Human-readable service provider name (e.g. PackyCode, OpenAI Official).' },
             providerType: { type: 'string', enum: ['relay', 'official', 'inherit'] },
             description: { type: 'string' },
             codexCliProfile: { type: 'string', description: 'Optional Codex CLI `-p <profile>` name.' },
             codexHome: { type: 'string', description: 'Optional isolated CODEX_HOME directory path.' },
             model: { type: 'string' },
+            reasoningEffort: {
+              type: 'string',
+              enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+            },
             baseUrl: { type: 'string', description: 'Optional OPENAI_BASE_URL override.' },
             apiKeyEnv: { type: 'string', description: 'Optional environment variable name containing the API key.' },
             useOutputSchema: { type: 'boolean', description: 'Pass --output-schema (default false for relay, true for official).' },
@@ -428,6 +443,22 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           required: ['profileId'],
           properties: {
             profileId: { type: 'string' },
+          },
+        },
+      },
+      {
+        name: 'set_codex_model',
+        description: 'Set or clear the Codex model for a mission, a profile, or the active default profile. Omit model or pass an empty string to follow the Codex default.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            missionId: { type: 'string' },
+            profileId: { type: 'string' },
+            model: { type: 'string', description: 'Codex model name, such as gpt-5.4. Empty or omitted clears the override.' },
+            reasoningEffort: {
+              type: 'string',
+              description: 'Optional reasoning effort override (minimal, low, medium, high, xhigh). Empty string clears the override.',
+            },
           },
         },
       },
@@ -452,11 +483,16 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           properties: {
             id: { type: 'string' },
             name: { type: 'string' },
+            providerName: { type: 'string', description: 'Human-readable service provider name (e.g. PackyCode, OpenAI Official).' },
             providerType: { type: 'string', enum: ['relay', 'official', 'inherit'] },
             description: { type: 'string' },
             codexCliProfile: { type: 'string' },
             codexHome: { type: 'string' },
             model: { type: 'string' },
+            reasoningEffort: {
+              type: 'string',
+              enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+            },
             baseUrl: { type: 'string' },
             apiKeyEnv: { type: 'string' },
             useOutputSchema: { type: 'boolean' },
@@ -499,6 +535,50 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           properties: {
             missionId: { type: 'string' },
             profileId: { type: 'string' },
+          },
+        },
+        _meta: APP_ONLY_META,
+      },
+      {
+        name: 'app_set_model',
+        description: 'App-only endpoint to set or clear a mission or profile Codex model. Omit model or pass an empty string to follow the Codex default.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            missionId: { type: 'string' },
+            profileId: { type: 'string' },
+            model: { type: 'string' },
+            reasoningEffort: {
+              type: 'string',
+              enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+            },
+          },
+        },
+        _meta: APP_ONLY_META,
+      },
+      {
+        name: 'app_fetch_models',
+        description: 'App-only endpoint to test provider connectivity and fetch real available models from <baseUrl>/models or local Codex models cache.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            profileId: { type: 'string' },
+            baseUrl: { type: 'string' },
+            codexHome: { type: 'string' },
+            apiKeyEnv: { type: 'string' },
+            providerName: { type: 'string' },
+            providerType: { type: 'string', enum: ['relay', 'official', 'inherit'] },
+          },
+        },
+        _meta: APP_ONLY_META,
+      },
+      {
+        name: 'app_inspect_codex_env',
+        description: 'App-only endpoint to inspect non-secret local Codex config.toml provider info and cached models.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            codexHome: { type: 'string' },
           },
         },
         _meta: APP_ONLY_META,
@@ -581,6 +661,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             sandboxMode: args.sandboxMode as SandboxMode | undefined,
             profileId: typeof args.profileId === 'string' ? args.profileId : undefined,
             model: typeof args.model === 'string' ? args.model : undefined,
+            reasoningEffort: typeof args.reasoningEffort === 'string' ? args.reasoningEffort : undefined,
             verificationCommands: Array.isArray(args.verificationCommands)
               ? args.verificationCommands.map(String)
               : [],
@@ -630,6 +711,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             mode: (args.mode as 'auto' | 'initial' | 'resume' | 'fresh_retry' | undefined) ?? 'auto',
             profileId: typeof args.profileId === 'string' ? args.profileId : undefined,
             model: typeof args.model === 'string' ? args.model : undefined,
+            reasoningEffort: typeof args.reasoningEffort === 'string' ? args.reasoningEffort : undefined,
             sandboxMode: args.sandboxMode as SandboxMode | undefined,
           });
           return textAndJson(
@@ -753,6 +835,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             {
               id: typeof args.id === 'string' ? args.id : undefined,
               name: String(args.name ?? 'Custom Profile'),
+              providerName: typeof args.providerName === 'string' ? args.providerName : undefined,
               providerType,
               description: typeof args.description === 'string' ? args.description : undefined,
               codexCliProfile: typeof args.codexCliProfile === 'string' ? args.codexCliProfile : undefined,
@@ -772,6 +855,39 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
         case 'app_set_default_profile': {
           const list = engine.setDefaultProfile(String(args.profileId));
           return textAndJson(`Default Codex profile set to "${list.defaultProfileId}".`, list);
+        }
+
+        case 'set_codex_model':
+        case 'app_set_model': {
+          const result = engine.setModel({
+            missionId: typeof args.missionId === 'string' ? args.missionId : undefined,
+            profileId: typeof args.profileId === 'string' ? args.profileId : undefined,
+            model: typeof args.model === 'string' ? args.model : undefined,
+            reasoningEffort: typeof args.reasoningEffort === 'string' ? args.reasoningEffort : undefined,
+          });
+          return textAndJson(
+            result.model ? `Codex model set to "${result.model}".` : 'Codex model override cleared.',
+            result,
+          );
+        }
+
+        case 'app_fetch_models': {
+          const result = await engine.fetchModels({
+            profileId: typeof args.profileId === 'string' ? args.profileId : undefined,
+            baseUrl: typeof args.baseUrl === 'string' ? args.baseUrl : undefined,
+            codexHome: typeof args.codexHome === 'string' ? args.codexHome : undefined,
+            apiKeyEnv: typeof args.apiKeyEnv === 'string' ? args.apiKeyEnv : undefined,
+            providerName: typeof args.providerName === 'string' ? args.providerName : undefined,
+            providerType: args.providerType as CodexProviderType | undefined,
+          });
+          return textAndJson(result.message, result);
+        }
+
+        case 'app_inspect_codex_env': {
+          const envInfo = engine.inspectCodexEnv(
+            typeof args.codexHome === 'string' ? args.codexHome : undefined,
+          );
+          return textAndJson('ok', envInfo);
         }
 
         case 'app_delete_profile': {

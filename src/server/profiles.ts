@@ -127,6 +127,16 @@ export class ProfileManager {
     return this.list();
   }
 
+  setProfileModel(profileId: string, model?: string): ProfilesConfigFile {
+    const profile = this.config.profiles.find((p) => p.id === profileId);
+    if (!profile) {
+      throw new Error(`Profile not found: ${profileId}`);
+    }
+    profile.model = model?.trim() || undefined;
+    this.persist();
+    return this.list();
+  }
+
   upsertProfile(input: Omit<CodexConnectionProfile, 'id'> & { id?: string }, setAsDefault = false): CodexConnectionProfile {
     const cleanId =
       input.id?.trim() ||
@@ -140,6 +150,7 @@ export class ProfileManager {
     const record: CodexConnectionProfile = {
       id: cleanId,
       name: input.name.trim() || cleanId,
+      providerName: input.providerName?.trim() || undefined,
       providerType: input.providerType,
       description: input.description?.trim() || undefined,
       codexCliProfile: input.codexCliProfile?.trim() || undefined,

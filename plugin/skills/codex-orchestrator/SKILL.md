@@ -40,15 +40,15 @@ profiles (Relay / Official), and review rounds are managed by the
 
 ## Step-by-Step Workflow
 
-### Codex Connection Profiles (Relay vs. Official)
-The plugin supports both **third-party Relay API services (`relay-compat`, default)** and **Official OpenAI subscription/API accounts (`official`)**, plus custom profiles with isolated `CODEX_HOME` or `-p <profile>`:
-- Call `list_codex_profiles` whenever the user asks which Codex channel is active or wants to switch between Relay and Official.
-- Use `save_codex_profile` / `set_default_codex_profile` to configure or switch channels (or let the user switch directly in the dashboard top bar).
-- Relay profiles disable `--output-schema` by default and automatically fall back from `codex exec resume` to `fresh_retry` (carrying full review context) if a relay does not support session continuation.
+### Zero-Config Universal Compatibility & Conversational Model Selection
+- **Universal Compatibility**: The plugin automatically inherits the user's local Codex CLI configuration (`~/.codex/config.toml` & auth) and uses universal compatible mode (text report extraction + automatic `resume → fresh_retry` fallback), working seamlessly for both third-party Relay services and Official OpenAI / ChatGPT accounts without manual switching.
+- **Model & Reasoning Effort**: By default, omit `model` and `reasoningEffort` so Codex follows the user's local Codex / ChatGPT client defaults. Only pass `model` or `reasoningEffort` (`minimal` | `low` | `medium` | `high` | `xhigh`) to `create_mission`, `dispatch_codex`, or `set_codex_model` when the user explicitly states them in conversation (e.g., *"用 gpt-5.4 高强度跑这次任务"*).
 
 ### Step 1: Plan & Create Mission
 1. Understand the user's goal and inspect the target repository briefly (stack,
-   existing test/typecheck commands, git status).
+   existing test/typecheck commands, git status). If the project already has
+   documented conventions or decision files (e.g. `AGENTS.md`, `docs/decisions.md`),
+   read and honor them — never create unsolicited private notes inside the user's repo.
 2. Decompose the work into 1–6 ordered sequential subtasks, each with clear,
    testable `acceptanceCriteria`.
 3. Call `create_mission` with:

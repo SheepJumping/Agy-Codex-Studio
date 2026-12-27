@@ -1,577 +1,412 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   App as McpApp,
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import {
+  CaretDown,
+  Check,
+  Cpu,
+  PlugsConnected,
+  Sparkle,
+} from '@phosphor-icons/react';
 import { z } from 'zod';
-import { ActivityStream } from './components/ActivityStream';
-import { DualAgentHeader } from './components/DualAgentHeader';
-import { FilesDiffPanel } from './components/FilesDiffPanel';
+import { HeroStatusCard } from './components/HeroStatusCard';
 import { HumanControls } from './components/HumanControls';
-import { ProfileModal } from './components/ProfileModal';
-import { ReviewScorecard } from './components/ReviewScorecard';
-import { TaskQueueBar } from './components/TaskQueueBar';
-import type { CodexConnectionProfile, DashboardSnapshot, RoundDetailPayload } from './types';
+import { StepChecklist } from './components/StepChecklist';
+import { formatReasoningEffort, resolveProviderDisplayName } from './plainText';
+import type { DashboardSnapshot, RoundDetailPayload } from './types';
 
 function toFileUri(workspacePath: string, relativePath: string): string {
-  const normalizedBase = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '');
-  const normalizedRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const joined = `${normalizedBase}/${normalizedRel}`;
-  return joined.startsWith('/') ? `file://${joined}` : `file:///${joined}`;
+  const base = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const rel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const joined = `${base}/${rel}`;
+  return (
+    (joined.startsWith('/') ? 'file://' : 'file:///') +
+    encodeURI(joined).replaceAll('#', '%23').replaceAll('?', '%3F')
+  );
 }
 
-export const App: React.FC = () => {
+export function App() {
   const appRef = useRef<McpApp | null>(null);
-  const pollingInFlightRef = useRef(false);
+  const reqSeqRef = useRef(0);
+  const missionMenuRef = useRef<HTMLDivElement>(null);
 
   const [connected, setConnected] = useState(false);
   const [canMessageBrain, setCanMessageBrain] = useState(false);
-  const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
-  const [selectedMissionId, setSelectedMissionId] = useState<string | undefined>(undefined);
-  const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>(undefined);
-  const [selectedRoundNum, setSelectedRoundNum] = useState<number | undefined>(undefined);
-  const [activeTab, setActiveTab] = useState<'activity' | 'diff' | 'review'>('activity');
-  const [roundDetail, setRoundDetail] = useState<RoundDetailPayload | null>(null);
-  const [busyAction, setBusyAction] = useState(false);
-  const [bannerError, setBannerError] = useState<string | null>(null);
-  const [showProfilesModal, setShowProfilesModal] = useState(false);
+  const [snapshot, setSnapshot] = useState<DashboardSnapshot>();
+  const [selectedId, setSelectedId] = useState<string>();
+  const [missionMenuOpen, setMissionMenuOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [syncError, setSyncError] = useState<string>();
 
-  const fetchSnapshot = useCallback(async (missionId?: string) => {
+  const callTool = useCallback(async (name: string, args: Record<string, unknown>) => {
     const app = appRef.current;
-    if (!app || pollingInFlightRef.current) return;
-    pollingInFlightRef.current = true;
-    try {
-      const res = await app.callServerTool({
-        name: 'app_get_snapshot',
-        arguments: missionId ? { missionId } : {},
-      });
-      if (res.structuredContent) {
-        setSnapshot(res.structuredContent as unknown as DashboardSnapshot);
-      }
-      setBannerError(null);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      pollingInFlightRef.current = false;
+    if (!app) throw new Error('工作台尚未连接');
+    const result = await app.callServerTool({ name, arguments: args });
+    if (result.isError || !result.structuredContent) {
+      const msg = result.content?.find((c) => c.type === 'text');
+      throw new Error(msg?.text ?? '服务端未返回有效结果');
     }
+    return result.structuredContent;
   }, []);
 
-  const fetchRoundDetail = useCallback(
-    async (missionId: string, taskId: string, roundNumber: number) => {
-      const app = appRef.current;
-      if (!app) return;
-      try {
-        const res = await app.callServerTool({
-          name: 'app_get_round_detail',
-          arguments: { missionId, taskId, roundNumber },
-        });
-        if (res.structuredContent) {
-          setRoundDetail(res.structuredContent as unknown as RoundDetailPayload);
-        }
-      } catch {
-        // Non-fatal; snapshot still renders
+  const refresh = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
+    try {
+      const data = await callTool('app_get_snapshot', { missionId: selectedId });
+      if (seq === reqSeqRef.current) {
+        setSnapshot(data as unknown as DashboardSnapshot);
+        setSyncError(undefined);
       }
-    },
-    [],
-  );
+    } catch (err) {
+      if (seq === reqSeqRef.current) {
+        setSyncError(`状态同步失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }, [callTool, selectedId]);
 
-  // Initialize MCP App SDK connection once
   useEffect(() => {
-    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '0.1.0' }, {});
+    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '0.2.0' }, {});
     appRef.current = app;
 
     app.ontoolinput = ({ arguments: args }) => {
-      if (args && typeof args.missionId === 'string') {
-        setSelectedMissionId(args.missionId);
-      }
+      if (typeof args?.missionId === 'string') setSelectedId(args.missionId);
     };
-
     app.ontoolresult = (result) => {
       if (result.structuredContent && 'missions' in result.structuredContent) {
-        const snap = result.structuredContent as unknown as DashboardSnapshot;
-        setSnapshot(snap);
-        if (snap.activeMission) {
-          setSelectedMissionId(snap.activeMission.id);
-        }
+        const data = result.structuredContent as unknown as DashboardSnapshot;
+        reqSeqRef.current++;
+        setSnapshot(data);
+        setSelectedId(data.activeMission?.id);
       }
     };
-
     app.onhostcontextchanged = (ctx) => {
       if (ctx.theme) applyDocumentTheme(ctx.theme);
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     };
 
-    let cancelled = false;
-    app
+    void app
       .connect()
       .then(() => {
-        if (cancelled) return;
+        if (appRef.current !== app) return;
         const ctx = app.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-
-        const caps = app.getHostCapabilities();
-        setCanMessageBrain(Boolean(caps?.message));
+        setCanMessageBrain(Boolean(app.getHostCapabilities()?.message));
         setConnected(true);
-        void fetchSnapshot();
       })
       .catch((err) => {
-        if (!cancelled) {
-          setBannerError(`MCP App handshake failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (appRef.current === app) {
+          setSyncError(`无法连接工作台：${err instanceof Error ? err.message : String(err)}`);
         }
       });
 
     return () => {
-      cancelled = true;
+      appRef.current = null;
+      void app.close();
     };
-  }, [fetchSnapshot]);
+  }, []);
 
-  const activeMission = snapshot?.activeMission ?? null;
+  useEffect(() => {
+    if (!missionMenuOpen) return;
+    const onPointer = (e: PointerEvent) => {
+      if (!missionMenuRef.current?.contains(e.target as Node)) setMissionMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMissionMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [missionMenuOpen]);
 
-  const selectedTask = useMemo(() => {
-    if (!activeMission) return undefined;
-    return (
-      activeMission.tasks.find((t) => t.id === selectedTaskId) ??
-      activeMission.tasks.find((t) => t.id === activeMission.activeTaskId) ??
-      activeMission.tasks[0]
-    );
-  }, [activeMission, selectedTaskId]);
+  const mission = snapshot?.activeMission ?? null;
+  const missionId = mission?.id;
+  const activeTask = mission?.tasks.find((t) => t.id === mission.activeTaskId);
+  const isLive = activeTask?.status === 'codex_running' || activeTask?.status === 'verifying';
+  const activeProfile =
+    snapshot?.profiles.find((p) => p.id === mission?.config.profileId) ??
+    snapshot?.profiles.find((p) => p.id === snapshot.defaultProfileId);
+  const codexEnv = snapshot?.codexEnv;
+  const activeModel = mission?.config.model ?? activeProfile?.model;
+  const activeEffort = mission?.config.reasoningEffort ?? codexEnv?.activeReasoningEffort;
+  const providerDisplayName = resolveProviderDisplayName(activeProfile, codexEnv);
+  const modelDisplay = activeModel || codexEnv?.activeModel || '跟随客户端默认';
+  const effortDisplay = formatReasoningEffort(activeEffort);
 
-  const effectiveRoundNumber = useMemo(() => {
-    if (!selectedTask || selectedTask.rounds.length === 0) return undefined;
-    if (
-      selectedRoundNum &&
-      selectedTask.rounds.some((r) => r.roundNumber === selectedRoundNum)
-    ) {
-      return selectedRoundNum;
-    }
-    return selectedTask.rounds[selectedTask.rounds.length - 1].roundNumber;
-  }, [selectedTask, selectedRoundNum]);
-
-  const selectedRound = useMemo(() => {
-    if (!selectedTask || !effectiveRoundNumber) return undefined;
-    return selectedTask.rounds.find((r) => r.roundNumber === effectiveRoundNumber);
-  }, [selectedTask, effectiveRoundNumber]);
-
-  const isCodexActive = Boolean(
-    activeMission?.tasks.some((t) => t.status === 'codex_running' || t.status === 'verifying'),
-  );
-
-  // Adaptive live polling
   useEffect(() => {
     if (!connected) return;
-    const intervalMs = isCodexActive ? 1200 : 3500;
-    const id = setInterval(() => {
-      void fetchSnapshot(selectedMissionId);
-    }, intervalMs);
-    return () => clearInterval(id);
-  }, [connected, isCodexActive, selectedMissionId, fetchSnapshot]);
-
-  // Fetch full round detail whenever selected task/round changes or snapshot updates
-  useEffect(() => {
-    if (!connected || !activeMission || !selectedTask || !effectiveRoundNumber) {
-      setRoundDetail(null);
-      return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function tick() {
+      await refresh();
+      if (!cancelled) timer = setTimeout(tick, isLive ? 1200 : 3500);
     }
-    void fetchRoundDetail(activeMission.id, selectedTask.id, effectiveRoundNumber);
-  }, [
-    connected,
-    activeMission?.id,
-    activeMission?.updatedAt,
-    snapshot?.activeRoundEventCount,
-    selectedTask?.id,
-    effectiveRoundNumber,
-    fetchRoundDetail,
-  ]);
+    void tick();
+    return () => {
+      cancelled = true;
+      reqSeqRef.current++;
+      clearTimeout(timer);
+    };
+  }, [connected, refresh, isLive]);
 
-  const handleOpenFile = async (relativePath: string) => {
-    const app = appRef.current;
-    if (!app || !activeMission) return;
-    const uri = toFileUri(activeMission.workspacePath, relativePath);
+  const loadRound = useCallback(
+    async (taskId: string, roundNumber: number, eventOffset: number) => {
+      const data = await callTool('app_get_round_detail', {
+        missionId,
+        taskId,
+        roundNumber,
+        eventOffset,
+      });
+      return data as unknown as RoundDetailPayload;
+    },
+    [callTool, missionId],
+  );
+
+  async function runAction(fn: () => Promise<unknown>): Promise<boolean> {
+    setBusy(true);
+    setError(undefined);
     try {
-      await app.request(
+      await fn();
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }
+
+  function invokeTool(name: string, args: Record<string, unknown>): Promise<boolean> {
+    return runAction(() => callTool(name, args));
+  }
+
+  async function handleOpenFile(relativePath: string) {
+    const app = appRef.current;
+    if (!app || !mission) return;
+    try {
+      const res = await app.request(
         {
           method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri },
+          params: { tabType: 'fileView', uri: toFileUri(mission.workspacePath, relativePath) },
         } as unknown as Parameters<typeof app.request>[0],
         z.object({ isError: z.boolean().optional() }).passthrough(),
       );
-    } catch {
-      // Ignore on surfaces without aux-pane fileView support
-    }
-  };
-
-  const handleStopCodex = async () => {
-    const app = appRef.current;
-    if (!app || !activeMission || !selectedTask) return;
-    setBusyAction(true);
-    try {
-      await app.callServerTool({
-        name: 'app_cancel_codex',
-        arguments: {
-          missionId: activeMission.id,
-          taskId: selectedTask.id,
-          reason: 'Stopped from AGY × Codex dashboard',
-        },
-      });
-      await fetchSnapshot(activeMission.id);
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const runHumanAction = async (
-    action: 'extend_rounds' | 'force_approve' | 'add_note_rework',
-    note: string,
-  ) => {
-    const app = appRef.current;
-    if (!app || !activeMission || !selectedTask) return;
-    setBusyAction(true);
-    try {
-      await app.callServerTool({
-        name: 'app_human_action',
-        arguments: {
-          missionId: activeMission.id,
-          taskId: selectedTask.id,
-          action,
-          note: note || undefined,
-          extraRounds: action === 'extend_rounds' ? 2 : undefined,
-        },
-      });
-      await fetchSnapshot(activeMission.id);
+      if (res.isError) throw new Error(relativePath);
+      setError(undefined);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
+      setError(`无法打开文件：${err instanceof Error ? err.message : String(err)}`);
     }
-  };
-
-  const handleNotifyBrain = async (text: string) => {
-    const app = appRef.current;
-    if (!app || !canMessageBrain) return;
-    setBusyAction(true);
-    try {
-      await app.sendMessage({
-        role: 'user',
-        content: [{ type: 'text', text }],
-      });
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleSetDefaultProfile = async (profileId: string) => {
-    const app = appRef.current;
-    if (!app) return;
-    setBusyAction(true);
-    try {
-      await app.callServerTool({
-        name: 'app_set_default_profile',
-        arguments: { profileId },
-      });
-      await fetchSnapshot(selectedMissionId);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleApplyMissionProfile = async (profileId: string) => {
-    const app = appRef.current;
-    if (!app || !activeMission) return;
-    setBusyAction(true);
-    try {
-      await app.callServerTool({
-        name: 'app_set_mission_profile',
-        arguments: { missionId: activeMission.id, profileId },
-      });
-      await fetchSnapshot(activeMission.id);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleSaveProfile = async (
-    profile: Omit<CodexConnectionProfile, 'id'> & { id?: string; setAsDefault?: boolean },
-  ) => {
-    const app = appRef.current;
-    if (!app) return;
-    setBusyAction(true);
-    try {
-      await app.callServerTool({
-        name: 'app_save_profile',
-        arguments: profile as Record<string, unknown>,
-      });
-      await fetchSnapshot(selectedMissionId);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleDeleteProfile = async (profileId: string) => {
-    const app = appRef.current;
-    if (!app) return;
-    setBusyAction(true);
-    try {
-      await app.callServerTool({
-        name: 'app_delete_profile',
-        arguments: { profileId },
-      });
-      await fetchSnapshot(selectedMissionId);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const profiles = snapshot?.profiles ?? [];
-  const defaultProfileId = snapshot?.defaultProfileId ?? 'relay-compat';
-  const effectiveProfileId = activeMission?.config.profileId ?? defaultProfileId;
-  const effectiveProfile = profiles.find((p) => p.id === effectiveProfileId) ?? profiles[0];
-
-  const eventsToDisplay =
-    roundDetail &&
-    roundDetail.taskId === selectedTask?.id &&
-    roundDetail.roundNumber === effectiveRoundNumber
-      ? roundDetail.events
-      : snapshot?.recentEvents ?? [];
+  }
 
   return (
-    <div className="app-shell">
+    <div className="workbench">
       <header className="topbar">
-        <div className="brand-group">
-          <div className="brand-mark">ACS</div>
-          <span className="brand-title">Agy-Codex-Studio</span>
+        <div className="topbar-left">
+          <div className="brand-badge" aria-hidden="true">
+            <Sparkle size={13} weight="fill" />
+          </div>
+          <span className="brand-name">Agy-Codex-Studio</span>
+
           {snapshot && snapshot.missions.length > 0 && (
-            <select
-              className="mission-select"
-              value={activeMission?.id ?? ''}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setSelectedMissionId(nextId);
-                setSelectedTaskId(undefined);
-                setSelectedRoundNum(undefined);
-                void fetchSnapshot(nextId);
-              }}
-            >
-              {snapshot.missions.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.title} ({m.completedTasks}/{m.totalTasks})
-                </option>
-              ))}
-            </select>
+            <div ref={missionMenuRef} className="popover-anchor mission-picker">
+              <button
+                type="button"
+                className={`mission-trigger ${missionMenuOpen ? 'is-open' : ''}`}
+                disabled={busy}
+                aria-expanded={missionMenuOpen}
+                onClick={() => setMissionMenuOpen((v) => !v)}
+                title={mission?.title}
+              >
+                <span className="mission-trigger-text">{mission?.title ?? '选择任务'}</span>
+                <CaretDown size={11} className="chip-caret" />
+              </button>
+
+              {missionMenuOpen && (
+                <div className="floating-menu mission-menu" role="listbox" aria-label="切换任务">
+                  <div className="menu-header">
+                    <span className="menu-title">任务列表</span>
+                    <span className="count-pill">{snapshot.missions.length}</span>
+                  </div>
+                  <div className="menu-list">
+                    {snapshot.missions.map((m) => {
+                      const selected = m.id === missionId;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`menu-option ${selected ? 'is-selected' : ''}`}
+                          onClick={() => {
+                            setSelectedId(m.id);
+                            setMissionMenuOpen(false);
+                            setError(undefined);
+                          }}
+                        >
+                          <div className="option-text">
+                            <span className="option-name">{m.title}</span>
+                            <span className="option-desc">
+                              已完成 {m.completedTasks}/{m.totalTasks} 步 ·{' '}
+                              {m.status === 'completed'
+                                ? '已完成'
+                                : m.status === 'needs_human'
+                                  ? '待确认'
+                                  : '进行中'}
+                            </span>
+                          </div>
+                          {selected && <Check size={14} weight="bold" className="option-check" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </div>
 
-        <div className="topbar-meta">
-          <button
-            type="button"
-            className={`btn ${effectiveProfile?.providerType === 'official' ? 'primary' : 'warning'}`}
-            style={{ padding: '3px 8px', fontSize: 11 }}
-            onClick={() => setShowProfilesModal(true)}
-            title="切换或配置 Codex 通道（中转站 / 官方账号）"
+        <div className="topbar-right">
+          <div
+            className="env-readonly-pill"
+            title={`自动跟随本机 Codex 客户端：${providerDisplayName} · ${modelDisplay}${effortDisplay ? ` · ${effortDisplay}` : ''}（如需更换模型或强度，直接在对话里说明即可）`}
           >
-            通道: {effectiveProfile?.name ?? effectiveProfileId}
-          </button>
-          <span className={`pill ${isCodexActive ? 'success' : ''}`}>
-            <span className={`dot ${isCodexActive ? 'pulse' : ''}`} />
-            {isCodexActive ? '实时监控中' : connected ? '已连接' : '连接中…'}
-          </span>
-          <button
-            type="button"
-            className="btn"
-            style={{ padding: '3px 8px', fontSize: 11 }}
-            onClick={() => void fetchSnapshot(selectedMissionId)}
-          >
-            刷新
-          </button>
+            <span className={`env-live-dot ${isLive ? 'is-live' : ''}`} />
+            <span className="env-pill-provider">{providerDisplayName}</span>
+            <span className="env-pill-sep">·</span>
+            <span className="env-pill-model">{modelDisplay}</span>
+            {effortDisplay && (
+              <>
+                <span className="env-pill-sep">·</span>
+                <span className="env-pill-effort">{effortDisplay}</span>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
-      {bannerError && (
-        <div
-          style={{
-            padding: '6px 14px',
-            background: 'var(--bg-danger)',
-            color: 'var(--text-danger)',
-            fontSize: 12,
-          }}
-        >
-          {bannerError}
+      {(error || syncError) && (
+        <div className="error-strip" role="alert">
+          {error ?? syncError}
         </div>
       )}
 
-      <main className="main-scroll">
-        {!activeMission ? (
-          <div className="empty-state">
-            <div style={{ fontSize: 15, fontWeight: 650, color: 'var(--text-primary)' }}>
-              欢迎使用 Agy-Codex-Studio
-            </div>
-            <div style={{ maxWidth: 440 }}>
-              在对话里告诉 Antigravity 你的开发需求（例如“用 Agy-Codex-Studio 协同完成 XXX”），反重力主脑会自动拆解子任务、派发给 Codex 执行、独立检查 Diff 与测试，并在这里实时直播全过程。
-            </div>
-          </div>
-        ) : (
-          <>
-            <DualAgentHeader
-              mission={activeMission}
-              activeTask={selectedTask}
-              activeProfileName={effectiveProfile?.name}
-              activeProviderType={effectiveProfile?.providerType}
-              onStopCodex={handleStopCodex}
-              stopping={busyAction}
-            />
-
-            <div className="workspace-layout">
-              <TaskQueueBar
-                tasks={activeMission.tasks}
-                selectedTaskId={selectedTask?.id}
-                maxRounds={activeMission.config.maxRoundsPerTask}
-                onSelectTask={(tid) => {
-                  setSelectedTaskId(tid);
-                  setSelectedRoundNum(undefined);
+      <main className="canvas" key={missionId ?? 'empty'}>
+        <div className="canvas-column">
+          {mission && snapshot ? (
+            <>
+              <HeroStatusCard
+                mission={mission}
+                task={activeTask}
+                providerName={providerDisplayName}
+                modelDisplay={modelDisplay}
+                effortDisplay={effortDisplay}
+                canMessageBrain={canMessageBrain}
+                busy={busy}
+                onStop={() =>
+                  void invokeTool('app_cancel_codex', {
+                    missionId,
+                    taskId: activeTask?.id,
+                    reason: '用户从工作台中止执行',
+                  })
+                }
+                onDecision={(action) => {
+                  if (!activeTask) return;
+                  void runAction(async () => {
+                    if (action === 'message') {
+                      const text = `请接手处理「${activeTask.title}」当前遇到的阻塞并继续推进。`;
+                      const res = await appRef.current!.sendMessage({
+                        role: 'user',
+                        content: [{ type: 'text', text }],
+                      });
+                      if (res.isError) throw new Error('未能把消息发送给反重力');
+                      return;
+                    }
+                    const args = { missionId, taskId: activeTask.id };
+                    await callTool('app_human_action', {
+                      ...args,
+                      action,
+                      extraRounds: action === 'extend_rounds' ? 2 : undefined,
+                    });
+                    if (action === 'extend_rounds') {
+                      await callTool('app_human_action', { ...args, action: 'add_note_rework' });
+                    }
+                  });
                 }}
               />
-
-              <section className="panel">
-                <div className="panel-header">
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {selectedTask
-                      ? `#${selectedTask.index + 1} ${selectedTask.title}`
-                      : '任务详情'}
-                  </span>
-                  <span className="muted" style={{ fontFamily: 'var(--font-mono)' }}>
-                    {activeMission.workspacePath}
-                  </span>
-                </div>
-
-                {selectedTask && (
-                  <>
-                    <div className="round-bar">
-                      <div className="round-pills">
-                        <span className="muted">执行轮次:</span>
-                        {selectedTask.rounds.length === 0 ? (
-                          <span className="muted">尚未派发</span>
-                        ) : (
-                          selectedTask.rounds.map((r) => {
-                            const icon =
-                              r.review?.verdict === 'approved'
-                                ? '✓'
-                                : r.review?.verdict === 'changes_requested'
-                                  ? '↺'
-                                  : r.codexRun.status === 'running'
-                                    ? '●'
-                                    : '';
-                            return (
-                              <button
-                                key={r.roundNumber}
-                                type="button"
-                                className={`round-btn ${r.roundNumber === effectiveRoundNumber ? 'active' : ''}`}
-                                onClick={() => setSelectedRoundNum(r.roundNumber)}
-                              >
-                                R{r.roundNumber} {icon} ({r.mode === 'resume' ? '返工' : '首轮'})
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                      {selectedRound?.codexRun.tokenUsage?.totalTokens ? (
-                        <span className="muted" style={{ fontFamily: 'var(--font-mono)' }}>
-                          Tokens: {selectedRound.codexRun.tokenUsage.totalTokens.toLocaleString()}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <div className="tab-strip">
-                      <button
-                        type="button"
-                        className={`tab-btn ${activeTab === 'activity' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('activity')}
-                      >
-                        实时动态 ({eventsToDisplay.length})
-                      </button>
-                      <button
-                        type="button"
-                        className={`tab-btn ${activeTab === 'diff' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('diff')}
-                      >
-                        改动与 Diff ({selectedRound?.evidence.filesChanged.length ?? 0})
-                      </button>
-                      <button
-                        type="button"
-                        className={`tab-btn ${activeTab === 'review' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('review')}
-                      >
-                        验收与审查 ({selectedRound?.review?.issues.length ?? 0})
-                      </button>
-                    </div>
-
-                    <div className="panel-body">
-                      {activeTab === 'activity' && <ActivityStream events={eventsToDisplay} />}
-
-                      {activeTab === 'diff' && (
-                        <FilesDiffPanel
-                          workspacePath={activeMission.workspacePath}
-                          filesChanged={selectedRound?.evidence.filesChanged ?? []}
-                          diffStat={selectedRound?.evidence.diffStat ?? ''}
-                          diffPatch={roundDetail?.diffPatch ?? ''}
-                          diffTruncated={roundDetail?.diffTruncated ?? false}
-                          onOpenFile={handleOpenFile}
-                        />
-                      )}
-
-                      {activeTab === 'review' && (
-                        <ReviewScorecard
-                          criteria={selectedTask.acceptanceCriteria}
-                          round={selectedRound}
-                        />
-                      )}
-                    </div>
-                  </>
-                )}
-              </section>
-            </div>
-          </>
-        )}
+              <StepChecklist
+                mission={mission}
+                eventCount={snapshot.activeRoundEventCount}
+                loadRound={loadRound}
+                onOpenFile={handleOpenFile}
+              />
+            </>
+          ) : (
+            <section className="empty-editorial">
+              <div className="empty-orb" aria-hidden="true">
+                <Sparkle size={22} weight="duotone" />
+              </div>
+              <h1>{snapshot ? '反重力主脑 × Codex 执行台已就绪' : '正在连接工作台…'}</h1>
+              {snapshot && (
+                <>
+                  <p>
+                    在对话中描述你想完成的功能或修复，反重力会拆解清晰步骤、派给 Codex 编码并逐项验收；所有过程都会在这里一目了然呈现。
+                  </p>
+                  <div className="empty-env-pills">
+                    <span className="empty-pill">
+                      <PlugsConnected size={13} />
+                      当前服务商：{providerDisplayName}
+                    </span>
+                    <span className="empty-pill">
+                      <Cpu size={13} />
+                      当前模型：{modelDisplay}
+                      {effortDisplay ? ` · ${effortDisplay}` : ''}
+                    </span>
+                  </div>
+                  <p className="empty-tip">
+                    自动兼容中转站与官方直连，默认跟随客户端模型；如需指定模型，直接在对话里说明即可。
+                  </p>
+                </>
+              )}
+            </section>
+          )}
+        </div>
       </main>
 
-      {activeMission && (
+      {mission && activeTask && (
         <HumanControls
-          mission={activeMission}
-          task={selectedTask}
+          key={activeTask.id}
+          task={activeTask}
+          busy={busy}
           canMessageBrain={canMessageBrain}
-          busy={busyAction}
-          onStopCodex={handleStopCodex}
-          onExtendRounds={(note) => void runHumanAction('extend_rounds', note)}
-          onForceApprove={(note) => void runHumanAction('force_approve', note)}
-          onManualRework={(note) => void runHumanAction('add_note_rework', note)}
-          onNotifyBrain={(msg) => void handleNotifyBrain(msg)}
-        />
-      )}
-
-      {showProfilesModal && (
-        <ProfileModal
-          profiles={profiles}
-          defaultProfileId={defaultProfileId}
-          activeMissionId={activeMission?.id}
-          activeMissionProfileId={activeMission?.config.profileId}
-          busy={busyAction}
-          onClose={() => setShowProfilesModal(false)}
-          onSetDefault={handleSetDefaultProfile}
-          onApplyToMission={handleApplyMissionProfile}
-          onSaveProfile={handleSaveProfile}
-          onDeleteProfile={handleDeleteProfile}
+          onAction={(action, note) =>
+            runAction(async () => {
+              if (action === 'message') {
+                const text = note
+                  ? `[关于「${activeTask.title}」的补充要求] ${note}`
+                  : `请查看「${mission.title}」的进度并继续推进。`;
+                const res = await appRef.current!.sendMessage({
+                  role: 'user',
+                  content: [{ type: 'text', text }],
+                });
+                if (res.isError) throw new Error('未能把消息发送给反重力');
+                return;
+              }
+              await callTool('app_human_action', {
+                missionId,
+                taskId: activeTask.id,
+                action,
+                note: note || undefined,
+              });
+            })
+          }
         />
       )}
     </div>
   );
-};
+}
