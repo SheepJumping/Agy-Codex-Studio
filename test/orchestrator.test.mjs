@@ -1,0 +1,385 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  OrchestratorEngine,
+  parseCodexJsonLine,
+} from '../dist/server.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const MOCK_CODEX = path.join(__dirname, 'mock-codex.mjs');
+
+function makeTempGitWorkspace() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-ws-'));
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(dir, 'README.md'), '# Test Repo\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
+
+test('parseCodexJsonLine parses session, commands, file edits, and token usage', () => {
+  const s = parseCodexJsonLine(JSON.stringify({ type: 'thread.started', thread_id: 'thr_abc' }));
+  assert.equal(s?.sessionId, 'thr_abc');
+
+  const cmd = parseCodexJsonLine(
+    JSON.stringify({
+      type: 'item.completed',
+      item: {
+        type: 'command_execution',
+        command: 'npm test',
+        exit_code: 0,
+        aggregated_output: 'All tests passed',
+      },
+    }),
+  );
+  assert.equal(cmd?.timelineEvent?.kind, 'command');
+  assert.equal(cmd?.timelineEvent?.status, 'ok');
+
+  const fileEdit = parseCodexJsonLine(
+    JSON.stringify({
+      type: 'item.completed',
+      item: {
+        type: 'file_change',
+        changes: [{ kind: 'modify', path: 'src/index.ts' }],
+      },
+    }),
+  );
+  assert.equal(fileEdit?.timelineEvent?.kind, 'file_edit');
+
+  const done = parseCodexJsonLine(
+    JSON.stringify({
+      type: 'turn.completed',
+      usage: { input_tokens: 100, output_tokens: 50 },
+    }),
+  );
+  assert.equal(done?.tokenUsage?.totalTokens, 150);
+
+  // Windows arg0 warning lines are filtered out cleanly
+  assert.equal(
+    parseCodexJsonLine('WARNING: failed to clean up stale arg0 temp dirs: access denied'),
+    null,
+  );
+});
+
+test('E2E loop: Dispatch R1 -> Independent Verify Fails -> Brain Rejects -> Auto-Resume R2 -> Verify Passes -> Approve -> Advance Queue', async () => {
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-data-'));
+
+  try {
+    const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+    const mission = engine.createMission({
+      title: 'Build calc helper',
+      goal: 'Implement add(a, b) accurately and verify with node check.',
+      workspacePath: workspaceDir,
+      maxRoundsPerTask: 3,
+      verificationCommands: [
+        'node -e "import(\'./calc.mjs\').then(m => { if (m.add(2, 3) !== 5) process.exit(1); })"',
+      ],
+      tasks: [
+        {
+          title: 'Implement add function',
+          description: 'Create calc.mjs exporting add(a, b).',
+          acceptanceCriteria: ['add(2, 3) returns 5'],
+        },
+        {
+          title: 'Follow-up subtask',
+          description: 'Verify queue advances.',
+          acceptanceCriteria: ['Queued cleanly'],
+        },
+      ],
+    });
+
+    const task1 = mission.tasks[0];
+    const task2 = mission.tasks[1];
+
+    // Round 1: dispatch mock Codex (produces buggy add: a + b + 1)
+    await engine.dispatchCodex({
+      missionId: mission.id,
+      taskId: task1.id,
+      instructions: 'Implement add(a, b) in calc.mjs.',
+    });
+
+    const wait1 = await engine.waitForCodex(mission.id, task1.id, 30);
+    assert.equal(wait1.finished, true);
+    assert.equal(wait1.taskStatus, 'in_review');
+    assert.equal(wait1.codexSessionId, 'sess-mock-12345');
+    assert.equal(wait1.evidenceSummary?.filesChangedCount, 1);
+
+    // Independent verification catches the bug (exit code 1, no syntax error)!
+    const ver1 = await engine.runVerification(mission.id, task1.id);
+    assert.equal(ver1.ran, true);
+    assert.equal(ver1.allPassed, false);
+    assert.equal(ver1.results[0].exitCode, 1);
+    assert.equal(ver1.results[0].stderrTail.trim(), '');
+
+    const pkg1 = engine.getReviewPackage({ missionId: mission.id, taskId: task1.id });
+    assert.match(pkg1.round.diffPatch, /return a \+ b \+ 1/);
+    assert.equal(pkg1.round.codexRun.structuredReport?.status, 'completed');
+
+    // Brain rejects Round 1 -> auto-dispatches Round 2 via `codex exec resume`
+    const review1 = await engine.submitReview({
+      missionId: mission.id,
+      taskId: task1.id,
+      verdict: 'changes_requested',
+      summary: 'add(2, 3) returned 6 instead of 5.',
+      criteriaResults: [{ id: 'AC-1', passed: false, note: 'Off by one' }],
+      issues: [
+        {
+          severity: 'blocker',
+          file: 'calc.mjs',
+          line: 1,
+          title: 'Off-by-one bug in add()',
+          description: 'add(a, b) returns a + b + 1.',
+          requiredFix: 'Return a + b.',
+        },
+      ],
+      autoDispatchRework: true,
+    });
+
+    assert.equal(review1.outcome, 'rework_dispatched');
+    assert.equal(review1.autoDispatchedRound?.roundNumber, 2);
+    assert.equal(review1.autoDispatchedRound?.mode, 'resume');
+
+    // Wait for Round 2 (resumed session fixes bug and keeps workspace-write sandbox)
+    const wait2 = await engine.waitForCodex(mission.id, task1.id, 30);
+    assert.equal(wait2.finished, true);
+    assert.equal(wait2.roundNumber, 2);
+    assert.equal(wait2.taskStatus, 'in_review');
+    const resumeCallMeta = JSON.parse(
+      fs.readFileSync(path.join(workspaceDir, '.git', 'mock-codex-last-call.json'), 'utf8'),
+    );
+    assert.equal(resumeCallMeta.isResume, true);
+    assert.equal(resumeCallMeta.sandboxMode, 'workspace-write');
+
+    // Independent verification now passes!
+    const ver2 = await engine.runVerification(mission.id, task1.id);
+    assert.equal(ver2.allPassed, true);
+
+    const pkg2 = engine.getReviewPackage({ missionId: mission.id, taskId: task1.id });
+    assert.equal(pkg2.previousReviewIssues.length, 1);
+    assert.match(pkg2.round.diffPatch, /return a \+ b;/);
+
+    // Brain approves Task 1 -> queue automatically advances to Task 2
+    const review2 = await engine.submitReview({
+      missionId: mission.id,
+      taskId: task1.id,
+      verdict: 'approved',
+      summary: 'Bug fixed and independent verification passed.',
+      criteriaResults: [{ id: 'AC-1', passed: true }],
+      issues: [],
+    });
+
+    assert.equal(review2.outcome, 'approved');
+    assert.equal(review2.nextTask?.id, task2.id);
+
+    const snap = engine.getDashboardSnapshot(mission.id);
+    assert.equal(snap.activeMission?.activeTaskId, task2.id);
+    assert.equal(snap.activeMission?.tasks[0].status, 'approved');
+    assert.equal(snap.activeMission?.tasks[0].rounds.length, 2);
+  } finally {
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Circuit breaker pauses auto-rework when maxRoundsPerTask is reached and supports human extend', async () => {
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-cb-'));
+
+  try {
+    const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+    const mission = engine.createMission({
+      title: 'Circuit breaker test',
+      goal: 'Ensure infinite rework loops are halted.',
+      workspacePath: workspaceDir,
+      maxRoundsPerTask: 2,
+      tasks: [
+        {
+          title: 'Stubborn bug task',
+          description: 'FAIL_FOREVER test case',
+          acceptanceCriteria: ['Must pass'],
+        },
+      ],
+    });
+    const task = mission.tasks[0];
+
+    await engine.dispatchCodex({
+      missionId: mission.id,
+      taskId: task.id,
+      instructions: 'FAIL_FOREVER',
+    });
+    await engine.waitForCodex(mission.id, task.id, 30);
+
+    // Round 1 rejected -> dispatches Round 2
+    const r1 = await engine.submitReview({
+      missionId: mission.id,
+      taskId: task.id,
+      verdict: 'changes_requested',
+      summary: 'Still wrong (FAIL_FOREVER)',
+      issues: [
+        {
+          severity: 'blocker',
+          file: 'calc.mjs',
+          title: 'Wrong operator',
+          description: 'Subtracts instead of adds',
+          requiredFix: 'Use +',
+        },
+      ],
+    });
+    assert.equal(r1.outcome, 'rework_dispatched');
+    await engine.waitForCodex(mission.id, task.id, 30);
+
+    // Round 2 rejected -> hits maxRoundsPerTask (2) -> circuit breaker triggers!
+    const r2 = await engine.submitReview({
+      missionId: mission.id,
+      taskId: task.id,
+      verdict: 'changes_requested',
+      summary: 'Still failing after 2 rounds',
+      issues: [
+        {
+          severity: 'blocker',
+          file: 'calc.mjs',
+          title: 'Still wrong',
+          description: 'Did not fix',
+          requiredFix: 'Use +',
+        },
+      ],
+    });
+    assert.equal(r2.outcome, 'circuit_breaker_triggered');
+    assert.equal(r2.circuitBreakerTriggered, true);
+    assert.equal(engine.store.getMission(mission.id)?.status, 'needs_human');
+    assert.equal(engine.store.getTask(mission.id, task.id).task.status, 'blocked_max_rounds');
+
+    // Human extends rounds by +2
+    const ext = await engine.handleHumanAction({
+      missionId: mission.id,
+      taskId: task.id,
+      action: 'extend_rounds',
+      extraRounds: 2,
+      note: 'Try once more with explicit hint',
+    });
+    assert.equal(ext.maxRoundsPerTask, 4);
+    assert.equal(engine.store.getTask(mission.id, task.id).task.status, 'changes_requested');
+  } finally {
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Relay profile disables --output-schema, auto-falls back when resume fails, and Official profile isolates CODEX_HOME', async () => {
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-profiles-'));
+
+  try {
+    const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+
+    // Default should include built-in relay-compat and official presets
+    const list = engine.listProfiles();
+    assert.equal(list.defaultProfileId, 'relay-compat');
+    assert.ok(list.profiles.some((p) => p.id === 'official'));
+
+    // 1) Test Relay profile: no --output-schema + resume failure auto-fallback to fresh_retry
+    const relayMission = engine.createMission({
+      title: 'Relay fallback test',
+      goal: 'Verify relay works without output-schema and falls back on resume failure.',
+      workspacePath: workspaceDir,
+      profileId: 'relay-compat',
+      tasks: [
+        {
+          title: 'Build add',
+          description: 'Create calc.mjs',
+          acceptanceCriteria: ['add(2,3) === 5'],
+        },
+      ],
+    });
+    const t1 = relayMission.tasks[0];
+
+    await engine.dispatchCodex({
+      missionId: relayMission.id,
+      taskId: t1.id,
+      instructions: 'Implement add(a, b).',
+    });
+    const w1 = await engine.waitForCodex(relayMission.id, t1.id, 30);
+    assert.equal(w1.finished, true);
+    assert.equal(w1.codexRun?.useOutputSchema, false);
+    // Fenced JSON block should still be parsed cleanly into structuredReport!
+    assert.equal(w1.codexRun?.structuredReport?.status, 'completed');
+
+    const call1 = JSON.parse(fs.readFileSync(path.join(workspaceDir, '.git', 'mock-codex-last-call.json'), 'utf8'));
+    assert.equal(call1.hasOutputSchema, false);
+
+    // Trigger rework with SIMULATE_RELAY_RESUME_FAIL so mock fails `exec resume` and runner falls back to `fresh_retry`
+    const rev1 = await engine.submitReview({
+      missionId: relayMission.id,
+      taskId: t1.id,
+      verdict: 'changes_requested',
+      summary: 'SIMULATE_RELAY_RESUME_FAIL — fix off by one',
+      issues: [
+        {
+          severity: 'blocker',
+          file: 'calc.mjs',
+          title: 'Off by one',
+          description: 'Wrong formula',
+          requiredFix: 'Return a + b',
+        },
+      ],
+    });
+    assert.equal(rev1.outcome, 'rework_dispatched');
+
+    const w2 = await engine.waitForCodex(relayMission.id, t1.id, 30);
+    assert.equal(w2.finished, true);
+    assert.equal(w2.taskStatus, 'in_review');
+    assert.equal(w2.codexRun?.fallbackTriggered, 'resume_to_fresh_retry');
+    assert.match(fs.readFileSync(path.join(workspaceDir, 'calc.mjs'), 'utf8'), /return a \+ b;/);
+
+    // 2) Test Official custom profile with isolated CODEX_HOME, -p profile, and auto schema fallback
+    engine.saveProfile(
+      {
+        id: 'official-custom',
+        name: 'Official Plus Isolated',
+        providerType: 'official',
+        codexHome: path.join(dataDir, 'official-home'),
+        codexCliProfile: 'plus',
+        useOutputSchema: true,
+        reworkStrategy: 'auto_resume',
+      },
+      true,
+    );
+    assert.equal(engine.listProfiles().defaultProfileId, 'official-custom');
+
+    const offMission = engine.createMission({
+      title: 'Official profile test',
+      goal: 'Verify official profile forwards CODEX_HOME, -p, and --output-schema.',
+      workspacePath: workspaceDir,
+      tasks: [
+        {
+          title: 'Run with official profile',
+          description: 'FORCE_GOOD',
+          acceptanceCriteria: ['Works with official profile'],
+        },
+      ],
+    });
+    await engine.dispatchCodex({
+      missionId: offMission.id,
+      taskId: offMission.tasks[0].id,
+      instructions: 'FORCE_GOOD',
+    });
+    const w3 = await engine.waitForCodex(offMission.id, offMission.tasks[0].id, 30);
+    assert.equal(w3.finished, true);
+    const call3 = JSON.parse(fs.readFileSync(path.join(workspaceDir, '.git', 'mock-codex-last-call.json'), 'utf8'));
+    assert.equal(call3.hasOutputSchema, true);
+    assert.equal(call3.cliProfile, 'plus');
+    assert.equal(call3.codexHome, path.join(dataDir, 'official-home'));
+  } finally {
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

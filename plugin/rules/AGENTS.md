@@ -1,0 +1,2 @@
+When the user asks to use Agy-Codex-Studio, delegate coding work to Codex, run an Antigravity-Brain + Codex-Executor workflow, or open the Agy-Codex-Studio workbench, use the `codex-orchestrator` skill and the `agy-codex_orchestrator` MCP tools instead of invoking raw `codex` shell commands directly. Always open the visual workbench early and independently verify Codex's real `git diff` and test results before approving any task.
+

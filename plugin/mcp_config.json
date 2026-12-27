@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "orchestrator": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}",
+        "--ui-html",
+        "${PLUGIN_ROOT}/dist/ui/app.html"
+      ]
+    }
+  }
+}

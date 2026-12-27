@@ -1,0 +1,963 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { captureGitBaseline, collectGitEvidence, killProcessTree, type GitBaseline } from './git-evidence.js';
+import { CODEX_REPORT_SCHEMA } from './prompts.js';
+import { makeId, type OrchestratorStore } from './store.js';
+import type {
+  CodexConnectionProfile,
+  CodexStructuredReport,
+  MissionRecord,
+  RoundMode,
+  RoundRecord,
+  SandboxMode,
+  TaskRecord,
+  TimelineEvent,
+  TokenUsage,
+} from './types.js';
+
+export interface ParsedCodexEvent {
+  sessionId?: string;
+  currentActivity?: string;
+  lastMessage?: string;
+  tokenUsage?: TokenUsage;
+  errorMessage?: string;
+  timelineEvent?: TimelineEvent;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function truncateText(text: string, maxLen = 1500): string {
+  if (text.length <= maxLen) return text;
+  return text.slice(0, maxLen) + `\n... [truncated ${text.length - maxLen} chars]`;
+}
+
+function shortOneLine(text: string, maxLen = 90): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  return clean.length <= maxLen ? clean : clean.slice(0, maxLen - 1) + '…';
+}
+
+export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return null;
+
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    if (trimmed.includes('arg0') && trimmed.includes('WARNING:')) {
+      return null;
+    }
+    return {
+      timelineEvent: {
+        id: makeId('evt'),
+        ts: nowIso(),
+        actor: 'codex',
+        kind: 'status',
+        title: 'Codex stdout',
+        detail: truncateText(trimmed, 800),
+        status: 'running',
+      },
+    };
+  }
+
+  const type = typeof obj.type === 'string' ? obj.type : '';
+
+  if (type === 'thread.started' || type === 'session.started') {
+    const sid =
+      (typeof obj.thread_id === 'string' && obj.thread_id) ||
+      (typeof obj.session_id === 'string' && obj.session_id) ||
+      undefined;
+    return {
+      sessionId: sid,
+      currentActivity: 'Session initialized',
+      timelineEvent: {
+        id: makeId('evt'),
+        ts: nowIso(),
+        actor: 'codex',
+        kind: 'status',
+        title: 'Codex session started',
+        detail: sid ? `Session ID: ${sid}` : undefined,
+        status: 'ok',
+        meta: sid ? { sessionId: sid } : undefined,
+      },
+    };
+  }
+
+  if (type === 'turn.started') {
+    return {
+      currentActivity: 'Codex analyzing task…',
+      timelineEvent: {
+        id: makeId('evt'),
+        ts: nowIso(),
+        actor: 'codex',
+        kind: 'status',
+        title: 'Turn started',
+        status: 'running',
+      },
+    };
+  }
+
+  if (type === 'turn.completed') {
+    const usageObj = obj.usage as Record<string, unknown> | undefined;
+    const tokenUsage: TokenUsage | undefined = usageObj
+      ? {
+          inputTokens: typeof usageObj.input_tokens === 'number' ? usageObj.input_tokens : undefined,
+          cachedInputTokens:
+            typeof usageObj.cached_input_tokens === 'number' ? usageObj.cached_input_tokens : undefined,
+          outputTokens: typeof usageObj.output_tokens === 'number' ? usageObj.output_tokens : undefined,
+          reasoningOutputTokens:
+            typeof usageObj.reasoning_output_tokens === 'number'
+              ? usageObj.reasoning_output_tokens
+              : undefined,
+          totalTokens:
+            typeof usageObj.total_tokens === 'number'
+              ? usageObj.total_tokens
+              : (typeof usageObj.input_tokens === 'number' ? usageObj.input_tokens : 0) +
+                (typeof usageObj.output_tokens === 'number' ? usageObj.output_tokens : 0),
+        }
+      : undefined;
+
+    const detail = tokenUsage
+      ? `Tokens — in: ${tokenUsage.inputTokens ?? 0}, out: ${tokenUsage.outputTokens ?? 0}`
+      : undefined;
+
+    return {
+      currentActivity: 'Turn completed',
+      tokenUsage,
+      timelineEvent: {
+        id: makeId('evt'),
+        ts: nowIso(),
+        actor: 'codex',
+        kind: 'status',
+        title: 'Codex turn completed',
+        detail,
+        status: 'ok',
+        meta: tokenUsage ? { tokenUsage } : undefined,
+      },
+    };
+  }
+
+  if (type === 'turn.failed' || type === 'error') {
+    const errObj = obj.error as Record<string, unknown> | string | undefined;
+    const message =
+      (typeof obj.message === 'string' && obj.message) ||
+      (typeof errObj === 'string' ? errObj : undefined) ||
+      (typeof errObj === 'object' && errObj !== null && typeof errObj.message === 'string'
+        ? errObj.message
+        : undefined) ||
+      JSON.stringify(obj);
+    return {
+      currentActivity: `Error: ${shortOneLine(message, 60)}`,
+      errorMessage: message,
+      timelineEvent: {
+        id: makeId('evt'),
+        ts: nowIso(),
+        actor: 'codex',
+        kind: 'error',
+        title: 'Codex reported an error',
+        detail: truncateText(message, 1500),
+        status: 'error',
+      },
+    };
+  }
+
+  if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
+    const item = (obj.item as Record<string, unknown>) ?? obj;
+    const itemType = typeof item.type === 'string' ? item.type : 'unknown';
+
+    if (itemType === 'command_execution' || itemType === 'local_shell_call') {
+      const cmd =
+        (typeof item.command === 'string' && item.command) ||
+        (Array.isArray(item.command) ? item.command.join(' ') : '(shell command)');
+      const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
+      const output =
+        (typeof item.aggregated_output === 'string' && item.aggregated_output) ||
+        (typeof item.output === 'string' && item.output) ||
+        '';
+
+      if (type === 'item.started') {
+        return {
+          currentActivity: `Running: ${shortOneLine(cmd, 65)}`,
+          timelineEvent: {
+            id: makeId('evt'),
+            ts: nowIso(),
+            actor: 'codex',
+            kind: 'command',
+            title: `Run: ${shortOneLine(cmd, 110)}`,
+            detail: cmd,
+            status: 'running',
+            meta: { command: cmd, phase: 'started' },
+          },
+        };
+      }
+      if (type === 'item.completed') {
+        const ok = exitCode === undefined || exitCode === 0;
+        return {
+          currentActivity: ok
+            ? `Command ok: ${shortOneLine(cmd, 60)}`
+            : `Command failed (${exitCode}): ${shortOneLine(cmd, 50)}`,
+          timelineEvent: {
+            id: makeId('evt'),
+            ts: nowIso(),
+            actor: 'codex',
+            kind: 'command',
+            title: `${ok ? 'Ran' : 'Failed'} (exit ${exitCode ?? '?'}): ${shortOneLine(cmd, 95)}`,
+            detail: output ? truncateText(output, 2000) : cmd,
+            status: ok ? 'ok' : 'error',
+            meta: { command: cmd, exitCode, phase: 'completed' },
+          },
+        };
+      }
+      return { currentActivity: `Running: ${shortOneLine(cmd, 65)}` };
+    }
+
+    if (itemType === 'file_change' || itemType === 'apply_patch') {
+      const changes = Array.isArray(item.changes)
+        ? (item.changes as Array<Record<string, unknown>>)
+        : [];
+      const paths = changes
+        .map((c) => `${typeof c.kind === 'string' ? c.kind : 'edit'} ${typeof c.path === 'string' ? c.path : ''}`.trim())
+        .filter(Boolean);
+      const summary = paths.length > 0 ? paths.join(', ') : 'workspace files';
+      if (type === 'item.completed' || type === 'item.started') {
+        return {
+          currentActivity: `Editing: ${shortOneLine(summary, 65)}`,
+          timelineEvent: {
+            id: makeId('evt'),
+            ts: nowIso(),
+            actor: 'codex',
+            kind: 'file_edit',
+            title: `${type === 'item.started' ? 'Editing' : 'Updated'} ${paths.length || 1} file(s)`,
+            detail: truncateText(paths.join('\n') || JSON.stringify(item), 1200),
+            status: type === 'item.completed' ? 'ok' : 'running',
+            meta: { changes },
+          },
+        };
+      }
+      return null;
+    }
+
+    if (itemType === 'reasoning') {
+      const text = typeof item.text === 'string' ? item.text : '';
+      if (!text || type === 'item.updated') return null;
+      return {
+        currentActivity: `Thinking: ${shortOneLine(text, 65)}`,
+        timelineEvent: {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'codex',
+          kind: 'reasoning',
+          title: shortOneLine(text, 100),
+          detail: truncateText(text, 1500),
+          status: 'ok',
+        },
+      };
+    }
+
+    if (itemType === 'agent_message' || itemType === 'assistant_message' || itemType === 'message') {
+      const text = typeof item.text === 'string' ? item.text : '';
+      if (!text || type === 'item.updated') return null;
+      return {
+        currentActivity: 'Codex wrote summary',
+        lastMessage: text,
+        timelineEvent: {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'codex',
+          kind: 'message',
+          title: 'Codex message',
+          detail: truncateText(text, 2500),
+          status: 'ok',
+        },
+      };
+    }
+
+    if (type === 'item.completed') {
+      return {
+        currentActivity: `Completed ${itemType}`,
+        timelineEvent: {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'codex',
+          kind: 'status',
+          title: `Codex item: ${itemType}`,
+          detail: truncateText(JSON.stringify(item), 800),
+          status: 'ok',
+        },
+      };
+    }
+  }
+
+  return null;
+}
+
+export interface ResolvedCodexCommand {
+  command: string;
+  baseArgs: string[];
+  display: string;
+}
+
+export function resolveCodexBinary(overrideBin?: string): ResolvedCodexCommand {
+  const envBin = overrideBin || process.env.CODEX_BIN;
+  if (envBin) {
+    if (envBin.endsWith('.js') || envBin.endsWith('.mjs') || envBin.endsWith('.cjs')) {
+      return {
+        command: process.execPath,
+        baseArgs: [envBin],
+        display: `node ${envBin}`,
+      };
+    }
+    return { command: envBin, baseArgs: [], display: envBin };
+  }
+
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    const globalCodexJs = path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+    if (fs.existsSync(globalCodexJs)) {
+      return {
+        command: process.execPath,
+        baseArgs: [globalCodexJs],
+        display: `node ${globalCodexJs}`,
+      };
+    }
+    return { command: 'codex.cmd', baseArgs: [], display: 'codex.cmd' };
+  }
+
+  return { command: 'codex', baseArgs: [], display: 'codex' };
+}
+
+function tryParseStructuredReport(raw?: string): CodexStructuredReport | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as CodexStructuredReport;
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {
+    const match = trimmed.match(/```json\s*([\s\S]*?)```/i);
+    if (match?.[1]) {
+      try {
+        return JSON.parse(match[1]) as CodexStructuredReport;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return undefined;
+}
+
+function looksLikeSchemaError(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('output_schema') ||
+    lower.includes('output-schema') ||
+    lower.includes('json_schema') ||
+    lower.includes('response_format') ||
+    lower.includes('text.format') ||
+    lower.includes('structured output')
+  );
+}
+
+export interface DispatchOptions {
+  missionId: string;
+  taskId: string;
+  prompt: string;
+  fallbackFreshPrompt?: string;
+  mode: RoundMode;
+  sandboxMode: SandboxMode;
+  profile: CodexConnectionProfile;
+  model?: string;
+  humanNote?: string;
+}
+
+export class CodexRunner {
+  private readonly store: OrchestratorStore;
+  private readonly activeProcesses = new Map<string, ChildProcess>();
+  private readonly overrideBin?: string;
+
+  constructor(store: OrchestratorStore, overrideBin?: string) {
+    this.store = store;
+    this.overrideBin = overrideBin;
+  }
+
+  private runKey(missionId: string, taskId: string): string {
+    return `${missionId}::${taskId}`;
+  }
+
+  isRunning(missionId: string, taskId: string): boolean {
+    return this.activeProcesses.has(this.runKey(missionId, taskId));
+  }
+
+  private buildChildEnv(profile: CodexConnectionProfile): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (profile.codexHome) {
+      const expandedHome = profile.codexHome.startsWith('~/') || profile.codexHome.startsWith('~\\')
+        ? path.join(os.homedir(), profile.codexHome.slice(2))
+        : profile.codexHome === '~'
+          ? os.homedir()
+          : profile.codexHome;
+      env.CODEX_HOME = expandedHome;
+    }
+    if (profile.baseUrl) {
+      env.OPENAI_BASE_URL = profile.baseUrl;
+    }
+    if (profile.apiKeyEnv) {
+      const resolvedKey = process.env[profile.apiKeyEnv];
+      if (resolvedKey) {
+        env.OPENAI_API_KEY = resolvedKey;
+      }
+    }
+    return env;
+  }
+
+  private buildCliArgs(params: {
+    baseArgs: string[];
+    mode: RoundMode;
+    workspacePath: string;
+    sandboxMode: SandboxMode;
+    profile: CodexConnectionProfile;
+    model?: string;
+    sessionId?: string;
+    lastMessagePath: string;
+    schemaPath: string;
+    useOutputSchema: boolean;
+  }): string[] {
+    const args: string[] = [...params.baseArgs];
+
+    if (params.mode === 'resume' && params.sessionId) {
+      // Place parent `exec` options (--cd, --sandbox, -p) BEFORE the `resume` subcommand
+      // so resumed sessions keep workspace-write permissions instead of reverting to read-only.
+      args.push(
+        'exec',
+        '--cd',
+        params.workspacePath,
+        '--sandbox',
+        params.sandboxMode,
+      );
+      if (params.profile.codexCliProfile) {
+        args.push('-p', params.profile.codexCliProfile);
+      }
+      args.push(
+        'resume',
+        params.sessionId,
+        '--json',
+        '--skip-git-repo-check',
+        '--output-last-message',
+        params.lastMessagePath,
+      );
+      if (params.useOutputSchema) {
+        args.push('--output-schema', params.schemaPath);
+      }
+      if (params.model) {
+        args.push('-m', params.model);
+      }
+      args.push('-');
+    } else {
+      args.push(
+        'exec',
+        '--json',
+        '--cd',
+        params.workspacePath,
+        '--sandbox',
+        params.sandboxMode,
+        '--skip-git-repo-check',
+        '--output-last-message',
+        params.lastMessagePath,
+      );
+      if (params.profile.codexCliProfile) {
+        args.push('-p', params.profile.codexCliProfile);
+      }
+      if (params.useOutputSchema) {
+        args.push('--output-schema', params.schemaPath);
+      }
+      if (params.model) {
+        args.push('-m', params.model);
+      }
+      args.push('-');
+    }
+
+    return args;
+  }
+
+  async dispatch(opts: DispatchOptions): Promise<RoundRecord> {
+    const { mission, task } = this.store.getTask(opts.missionId, opts.taskId);
+    const key = this.runKey(mission.id, task.id);
+    if (this.activeProcesses.has(key)) {
+      throw new Error(`Codex is already running for task ${task.id}. Wait or cancel it first.`);
+    }
+
+    const roundNumber = task.rounds.length + 1;
+    const effectiveMode: RoundMode =
+      opts.mode === 'resume' && !task.codexSessionId ? 'initial' : opts.mode;
+
+    const effectiveModel = opts.model ?? opts.profile.model ?? mission.config.model;
+    const baseline = await captureGitBaseline(mission.workspacePath);
+    const eventsFile = this.store.getRoundEventsPath(mission.id, task.index, roundNumber);
+    const diffPatchFile = this.store.getRoundDiffPath(mission.id, task.index, roundNumber);
+    const artifactsDir = this.store.getCodexArtifactsDir(mission.id);
+    const schemaPath = path.join(artifactsDir, 'codex-report.schema.json');
+    const lastMessagePath = path.join(artifactsDir, `t${task.index + 1}-r${roundNumber}-last-message.txt`);
+
+    fs.writeFileSync(schemaPath, JSON.stringify(CODEX_REPORT_SCHEMA, null, 2), 'utf8');
+
+    const round: RoundRecord = {
+      roundNumber,
+      mode: effectiveMode,
+      promptSent: opts.prompt,
+      humanNote: opts.humanNote,
+      eventsFile,
+      codexRun: {
+        status: 'starting',
+        profileId: opts.profile.id,
+        profileName: opts.profile.name,
+        providerType: opts.profile.providerType,
+        model: effectiveModel,
+        sandboxMode: opts.sandboxMode,
+        useOutputSchema: opts.profile.useOutputSchema,
+        startedAt: nowIso(),
+        currentActivity: 'Launching Codex CLI…',
+      },
+      evidence: {
+        isGitRepo: baseline.isGitRepo,
+        baseHead: baseline.baseHead,
+        gitStatusBefore: baseline.gitStatusBefore,
+        gitStatusAfter: [],
+        filesChanged: [],
+        diffStat: '',
+        diffPatchFile,
+        verificationRuns: [],
+      },
+    };
+
+    task.rounds.push(round);
+    task.currentRound = roundNumber;
+    task.status = 'codex_running';
+    task.updatedAt = nowIso();
+    mission.activeTaskId = task.id;
+    mission.status = 'running';
+    mission.brainState = {
+      phase: 'monitoring',
+      message: `Dispatched Round ${roundNumber}/${mission.config.maxRoundsPerTask} (${effectiveMode}, ${opts.profile.name}) to Codex for "${task.title}"`,
+      updatedAt: nowIso(),
+    };
+    this.store.saveMission(mission);
+
+    this.store.appendEvent(eventsFile, {
+      id: makeId('evt'),
+      ts: nowIso(),
+      actor: 'brain',
+      kind: 'status',
+      title: `Dispatched Round ${roundNumber} (${effectiveMode}) via ${opts.profile.name}`,
+      detail: opts.prompt.slice(0, 1200),
+      status: 'running',
+      meta: {
+        mode: effectiveMode,
+        providerType: opts.profile.providerType,
+        profileId: opts.profile.id,
+        useOutputSchema: opts.profile.useOutputSchema,
+        sandboxMode: opts.sandboxMode,
+        model: effectiveModel,
+      },
+    });
+
+    this.spawnAttempt({
+      key,
+      mission,
+      task,
+      round,
+      baseline,
+      diffPatchFile,
+      eventsFile,
+      lastMessagePath,
+      schemaPath,
+      profile: opts.profile,
+      sandboxMode: opts.sandboxMode,
+      model: effectiveModel,
+      mode: effectiveMode,
+      prompt: opts.prompt,
+      fallbackFreshPrompt: opts.fallbackFreshPrompt,
+      useOutputSchema: opts.profile.useOutputSchema,
+      attemptedResumeFallback: false,
+      attemptedSchemaFallback: false,
+    });
+
+    return round;
+  }
+
+  private spawnAttempt(ctx: {
+    key: string;
+    mission: MissionRecord;
+    task: TaskRecord;
+    round: RoundRecord;
+    baseline: GitBaseline;
+    diffPatchFile: string;
+    eventsFile: string;
+    lastMessagePath: string;
+    schemaPath: string;
+    profile: CodexConnectionProfile;
+    sandboxMode: SandboxMode;
+    model?: string;
+    mode: RoundMode;
+    prompt: string;
+    fallbackFreshPrompt?: string;
+    useOutputSchema: boolean;
+    attemptedResumeFallback: boolean;
+    attemptedSchemaFallback: boolean;
+  }): void {
+    const {
+      key,
+      mission,
+      task,
+      round,
+      baseline,
+      diffPatchFile,
+      eventsFile,
+      lastMessagePath,
+      schemaPath,
+      profile,
+      sandboxMode,
+      model,
+      mode,
+      prompt,
+      useOutputSchema,
+    } = ctx;
+
+    const bin = resolveCodexBinary(this.overrideBin);
+    const codexArgs = this.buildCliArgs({
+      baseArgs: bin.baseArgs,
+      mode,
+      workspacePath: mission.workspacePath,
+      sandboxMode,
+      profile,
+      model,
+      sessionId: task.codexSessionId,
+      lastMessagePath,
+      schemaPath,
+      useOutputSchema,
+    });
+
+    const child = spawn(bin.command, codexArgs, {
+      cwd: mission.workspacePath,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: this.buildChildEnv(profile),
+    });
+
+    this.activeProcesses.set(key, child);
+    round.mode = mode;
+    round.codexRun.pid = child.pid;
+    round.codexRun.status = 'running';
+    round.codexRun.useOutputSchema = useOutputSchema;
+    round.codexRun.error = undefined;
+    round.codexRun.currentActivity = `Codex running (${profile.providerType === 'relay' ? 'Relay' : profile.providerType === 'official' ? 'Official' : 'Local'})…`;
+    this.store.saveMission(mission);
+
+    if (child.stdin) {
+      child.stdin.write(prompt, 'utf8');
+      child.stdin.end();
+    }
+
+    let stdoutBuffer = '';
+    let stderrAccum = '';
+    let saveThrottleTimer: NodeJS.Timeout | null = null;
+    const scheduleSave = () => {
+      if (saveThrottleTimer) return;
+      saveThrottleTimer = setTimeout(() => {
+        saveThrottleTimer = null;
+        this.store.saveMission(mission);
+      }, 300);
+    };
+
+    const handleParsedLine = (line: string) => {
+      const parsed = parseCodexJsonLine(line);
+      if (!parsed) return;
+      if (parsed.sessionId) {
+        task.codexSessionId = parsed.sessionId;
+      }
+      if (parsed.currentActivity) {
+        round.codexRun.currentActivity = parsed.currentActivity;
+      }
+      if (parsed.lastMessage) {
+        round.codexRun.lastMessage = parsed.lastMessage;
+      }
+      if (parsed.tokenUsage) {
+        round.codexRun.tokenUsage = parsed.tokenUsage;
+      }
+      if (parsed.errorMessage) {
+        round.codexRun.error = parsed.errorMessage;
+      }
+      if (parsed.timelineEvent) {
+        this.store.appendEvent(eventsFile, parsed.timelineEvent);
+      }
+      scheduleSave();
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuffer += chunk.toString('utf8');
+      let nl = stdoutBuffer.indexOf('\n');
+      while (nl >= 0) {
+        const line = stdoutBuffer.slice(0, nl);
+        stdoutBuffer = stdoutBuffer.slice(nl + 1);
+        handleParsedLine(line);
+        nl = stdoutBuffer.indexOf('\n');
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stderrAccum += text;
+      if (stderrAccum.length > 20_000) stderrAccum = stderrAccum.slice(-10_000);
+
+      for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (trimmed.includes('arg0') && trimmed.includes('WARNING:')) continue;
+        this.store.appendEvent(eventsFile, {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'codex',
+          kind: trimmed.toLowerCase().includes('error') ? 'error' : 'status',
+          title: 'Codex stderr',
+          detail: truncateText(trimmed, 800),
+          status: trimmed.toLowerCase().includes('error') ? 'error' : 'warn',
+        });
+      }
+    });
+
+    const finalizeAttempt = async (exitCode: number | null, spawnErr?: Error) => {
+      if (saveThrottleTimer) {
+        clearTimeout(saveThrottleTimer);
+        saveThrottleTimer = null;
+      }
+      if (stdoutBuffer.trim()) {
+        handleParsedLine(stdoutBuffer);
+        stdoutBuffer = '';
+      }
+
+      this.activeProcesses.delete(key);
+
+      const wasCancelled = round.codexRun.status === 'cancelled';
+      const failed = Boolean(spawnErr || (exitCode !== null && exitCode !== 0));
+      const combinedError = [spawnErr?.message, round.codexRun.error, stderrAccum].filter(Boolean).join('\n');
+
+      // Automatic Relay Compatibility Fallback #1: `--output-schema` rejected by provider
+      if (!wasCancelled && failed && useOutputSchema && !ctx.attemptedSchemaFallback && looksLikeSchemaError(combinedError)) {
+        round.codexRun.fallbackTriggered = 'disabled_output_schema';
+        this.store.appendEvent(eventsFile, {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'system',
+          kind: 'status',
+          title: 'Auto-fallback: Provider rejected --output-schema; retrying without schema',
+          detail: truncateText(combinedError, 600),
+          status: 'warn',
+        });
+        this.spawnAttempt({
+          ...ctx,
+          useOutputSchema: false,
+          attemptedSchemaFallback: true,
+        });
+        return;
+      }
+
+      // Automatic Relay Compatibility Fallback #2: `codex exec resume` failed -> fall back to `fresh_retry` with full review context
+      if (
+        !wasCancelled &&
+        failed &&
+        mode === 'resume' &&
+        profile.reworkStrategy === 'auto_resume' &&
+        !ctx.attemptedResumeFallback &&
+        ctx.fallbackFreshPrompt
+      ) {
+        round.codexRun.fallbackTriggered = 'resume_to_fresh_retry';
+        round.promptSent = ctx.fallbackFreshPrompt;
+        task.codexSessionId = undefined;
+        this.store.appendEvent(eventsFile, {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'system',
+          kind: 'status',
+          title: `Auto-fallback: codex exec resume failed (exit ${exitCode ?? 'err'}) → retrying as fresh session with full review context`,
+          detail: truncateText(combinedError, 600),
+          status: 'warn',
+        });
+        this.spawnAttempt({
+          ...ctx,
+          mode: 'fresh_retry',
+          prompt: ctx.fallbackFreshPrompt,
+          attemptedResumeFallback: true,
+        });
+        return;
+      }
+
+      if (fs.existsSync(lastMessagePath)) {
+        try {
+          const msg = fs.readFileSync(lastMessagePath, 'utf8').trim();
+          if (msg) round.codexRun.lastMessage = msg;
+        } catch {
+          // ignore
+        }
+      }
+      round.codexRun.structuredReport = tryParseStructuredReport(round.codexRun.lastMessage);
+      round.codexRun.exitCode = exitCode;
+      round.codexRun.finishedAt = nowIso();
+
+      if (wasCancelled) {
+        task.status = 'cancelled';
+        round.codexRun.currentActivity = 'Cancelled';
+        mission.brainState = {
+          phase: 'waiting_user',
+          message: `Codex Round ${round.roundNumber} was cancelled.`,
+          updatedAt: nowIso(),
+        };
+      } else if (failed) {
+        round.codexRun.status = 'failed';
+        round.codexRun.error =
+          spawnErr?.message ||
+          round.codexRun.error ||
+          stderrAccum.trim().slice(-1000) ||
+          `Codex exited with code ${exitCode}`;
+        round.codexRun.currentActivity = `Failed (exit ${exitCode ?? 'err'})`;
+        task.status = 'failed';
+        mission.brainState = {
+          phase: 'reviewing',
+          message: `Codex Round ${round.roundNumber} exited with error (${exitCode ?? 'spawn error'}). Brain inspecting.`,
+          updatedAt: nowIso(),
+        };
+      } else {
+        round.codexRun.status = 'completed';
+        round.codexRun.currentActivity = 'Completed — collecting Git evidence';
+        task.status = 'verifying';
+        this.store.saveMission(mission);
+
+        const evidence = await collectGitEvidence(
+          mission.workspacePath,
+          baseline,
+          diffPatchFile,
+          (file, content) => this.store.writeDiffPatch(file, content),
+        );
+        round.evidence = evidence;
+        round.codexRun.currentActivity = `Completed (${evidence.filesChanged.length} file(s) changed)`;
+        task.status = 'in_review';
+        mission.status = 'reviewing';
+        mission.brainState = {
+          phase: 'reviewing',
+          message: `Codex finished Round ${round.roundNumber} (${evidence.filesChanged.length} files changed). Ready for Antigravity review.`,
+          updatedAt: nowIso(),
+        };
+
+        this.store.appendEvent(eventsFile, {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'verifier',
+          kind: 'verification',
+          title: `Collected Git evidence: ${evidence.filesChanged.length} file(s) changed`,
+          detail: evidence.diffStat,
+          status: 'ok',
+        });
+      }
+
+      task.updatedAt = nowIso();
+      this.store.saveMission(mission);
+      this.store.emit('codex:finished', { missionId: mission.id, taskId: task.id, roundNumber: round.roundNumber });
+    };
+
+    child.on('error', (err) => {
+      void finalizeAttempt(-1, err);
+    });
+
+    child.on('close', (code) => {
+      void finalizeAttempt(code);
+    });
+  }
+
+  cancel(missionId: string, taskId: string, reason = 'Cancelled by request'): boolean {
+    const key = this.runKey(missionId, taskId);
+    const child = this.activeProcesses.get(key);
+    const { mission, task } = this.store.getTask(missionId, taskId);
+    const latestRound = task.rounds[task.rounds.length - 1];
+
+    if (!child) {
+      return false;
+    }
+
+    if (latestRound) {
+      latestRound.codexRun.status = 'cancelled';
+      latestRound.codexRun.error = reason;
+      latestRound.codexRun.currentActivity = `Cancelling: ${reason}`;
+      this.store.appendEvent(latestRound.eventsFile, {
+        id: makeId('evt'),
+        ts: nowIso(),
+        actor: 'human',
+        kind: 'status',
+        title: 'Codex run cancelled',
+        detail: reason,
+        status: 'warn',
+      });
+    }
+    this.store.saveMission(mission);
+
+    if (child.pid) {
+      killProcessTree(child.pid);
+    } else {
+      child.kill();
+    }
+    return true;
+  }
+
+  async waitForCompletion(
+    missionId: string,
+    taskId: string,
+    timeoutSeconds = 90,
+  ): Promise<{ finished: boolean; timedOut: boolean; round: RoundRecord | undefined }> {
+    const { task } = this.store.getTask(missionId, taskId);
+    const currentRound = task.rounds[task.rounds.length - 1];
+    if (!currentRound || !this.isRunning(missionId, taskId)) {
+      return { finished: true, timedOut: false, round: currentRound };
+    }
+
+    return new Promise((resolve) => {
+      const onFinished = (payload: { missionId: string; taskId: string }) => {
+        if (payload.missionId !== missionId || payload.taskId !== taskId) return;
+        cleanup();
+        const latest = this.store.getTask(missionId, taskId).task;
+        resolve({
+          finished: true,
+          timedOut: false,
+          round: latest.rounds[latest.rounds.length - 1],
+        });
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        const latest = this.store.getTask(missionId, taskId).task;
+        resolve({
+          finished: false,
+          timedOut: true,
+          round: latest.rounds[latest.rounds.length - 1],
+        });
+      }, Math.max(1, timeoutSeconds) * 1000);
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.store.off('codex:finished', onFinished);
+      };
+
+      this.store.on('codex:finished', onFinished);
+
+      if (!this.isRunning(missionId, taskId)) {
+        cleanup();
+        const latest = this.store.getTask(missionId, taskId).task;
+        resolve({
+          finished: true,
+          timedOut: false,
+          round: latest.rounds[latest.rounds.length - 1],
+        });
+      }
+    });
+  }
+}
