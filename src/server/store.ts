@@ -253,6 +253,18 @@ export class OrchestratorStore extends EventEmitter {
     return { events, total };
   }
 
+  countEvents(eventsFile: string): number {
+    if (!eventsFile || !fs.existsSync(eventsFile)) {
+      return 0;
+    }
+    const raw = fs.readFileSync(eventsFile, 'utf8');
+    let count = 0;
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.trim().length > 0) count++;
+    }
+    return count;
+  }
+
   writeDiffPatch(diffFile: string, patchText: string): void {
     writeFileAtomic(diffFile, patchText);
   }
@@ -285,7 +297,6 @@ export class OrchestratorStore extends EventEmitter {
       this.getLatestMission() ??
       null;
 
-    let recentEvents: TimelineEvent[] = [];
     let activeRoundEventCount = 0;
 
     if (activeMission) {
@@ -294,9 +305,7 @@ export class OrchestratorStore extends EventEmitter {
         activeMission.tasks[activeMission.tasks.length - 1];
       const latestRound = activeTask?.rounds[activeTask.rounds.length - 1];
       if (latestRound) {
-        const res = this.readTailEvents(latestRound.eventsFile, 120);
-        recentEvents = res.events;
-        activeRoundEventCount = res.total;
+        activeRoundEventCount = this.countEvents(latestRound.eventsFile);
       }
     }
 
@@ -315,7 +324,6 @@ export class OrchestratorStore extends EventEmitter {
       },
       missions,
       activeMission,
-      recentEvents,
       activeRoundEventCount,
     };
   }

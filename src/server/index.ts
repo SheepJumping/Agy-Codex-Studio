@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,7 @@ export { OrchestratorStore } from './store.js';
 export { ProfileManager, BUILTIN_PROFILES } from './profiles.js';
 export { parseCodexConfigToml, inspectCodexEnvironment, readCodexModelsCache } from './codex-discovery.js';
 export { parseCodexJsonLine, parseRateLimitReset, resolveCodexBinary } from './codex-runner.js';
+export { parseCodexRolloutLine, SubagentRolloutTracker, extractSubagentCollabUpdate } from './subagent-tracker.js';
 export { captureGitBaseline, collectGitEvidence, runVerificationCommand } from './git-evidence.js';
 import type {
   BrainPhase,
@@ -65,6 +67,39 @@ function loadUiHtml(uiHtmlPath: string): string {
 </html>`;
 }
 
+function openInFileManager(targetPath: string, revealFile = false): Promise<void> {
+  const resolved = fs.realpathSync.native(path.resolve(targetPath));
+  if (!fs.existsSync(resolved)) {
+    return Promise.reject(new Error(`Path not found: ${resolved}`));
+  }
+
+  let cmd: string;
+  let args: string[];
+  if (process.platform === 'win32') {
+    cmd = path.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe');
+    args = revealFile ? [`/select,${resolved}`] : [resolved];
+  } else if (process.platform === 'darwin') {
+    cmd = 'open';
+    args = revealFile ? ['-R', resolved] : [resolved];
+  } else {
+    cmd = 'xdg-open';
+    args = [revealFile ? path.dirname(resolved) : resolved];
+  }
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    });
+    child.once('error', (err) => reject(err));
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
 function textAndJson(summaryText: string, data: unknown) {
   return {
     content: [
@@ -81,7 +116,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
   const server = new Server(
     {
       name: 'agy-codex-orchestrator',
-      version: '0.2.0',
+      version: '1.0.0',
     },
     {
       capabilities: {
@@ -465,120 +500,11 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
       // --- App-only tools (hidden from model, callable only by the MCP App iframe) ---
       {
         name: 'app_get_snapshot',
-        description: 'App-only polling endpoint returning mission list, profiles, active mission, and recent events.',
+        description: 'App-only polling endpoint returning mission list, profiles, active mission, and detected Codex environment.',
         inputSchema: {
           type: 'object',
           properties: {
             missionId: { type: 'string' },
-          },
-        },
-        _meta: APP_ONLY_META,
-      },
-      {
-        name: 'app_save_profile',
-        description: 'App-only endpoint to create or update a Codex connection profile from the dashboard.',
-        inputSchema: {
-          type: 'object',
-          required: ['name', 'providerType'],
-          properties: {
-            id: { type: 'string' },
-            name: { type: 'string' },
-            providerName: { type: 'string', description: 'Human-readable service provider name (e.g. PackyCode, OpenAI Official).' },
-            providerType: { type: 'string', enum: ['relay', 'official', 'inherit'] },
-            description: { type: 'string' },
-            codexCliProfile: { type: 'string' },
-            codexHome: { type: 'string' },
-            model: { type: 'string' },
-            reasoningEffort: {
-              type: 'string',
-              enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
-            },
-            baseUrl: { type: 'string' },
-            apiKeyEnv: { type: 'string' },
-            useOutputSchema: { type: 'boolean' },
-            reworkStrategy: { type: 'string', enum: ['auto_resume', 'always_fresh'] },
-            setAsDefault: { type: 'boolean' },
-          },
-        },
-        _meta: APP_ONLY_META,
-      },
-      {
-        name: 'app_set_default_profile',
-        description: 'App-only endpoint to set default Codex connection profile.',
-        inputSchema: {
-          type: 'object',
-          required: ['profileId'],
-          properties: {
-            profileId: { type: 'string' },
-          },
-        },
-        _meta: APP_ONLY_META,
-      },
-      {
-        name: 'app_delete_profile',
-        description: 'App-only endpoint to delete a custom Codex connection profile.',
-        inputSchema: {
-          type: 'object',
-          required: ['profileId'],
-          properties: {
-            profileId: { type: 'string' },
-          },
-        },
-        _meta: APP_ONLY_META,
-      },
-      {
-        name: 'app_set_mission_profile',
-        description: 'App-only endpoint to switch the Codex connection profile for an existing mission.',
-        inputSchema: {
-          type: 'object',
-          required: ['missionId', 'profileId'],
-          properties: {
-            missionId: { type: 'string' },
-            profileId: { type: 'string' },
-          },
-        },
-        _meta: APP_ONLY_META,
-      },
-      {
-        name: 'app_set_model',
-        description: 'App-only endpoint to set or clear a mission or profile Codex model. Omit model or pass an empty string to follow the Codex default.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            missionId: { type: 'string' },
-            profileId: { type: 'string' },
-            model: { type: 'string' },
-            reasoningEffort: {
-              type: 'string',
-              enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
-            },
-          },
-        },
-        _meta: APP_ONLY_META,
-      },
-      {
-        name: 'app_fetch_models',
-        description: 'App-only endpoint to test provider connectivity and fetch real available models from <baseUrl>/models or local Codex models cache.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            profileId: { type: 'string' },
-            baseUrl: { type: 'string' },
-            codexHome: { type: 'string' },
-            apiKeyEnv: { type: 'string' },
-            providerName: { type: 'string' },
-            providerType: { type: 'string', enum: ['relay', 'official', 'inherit'] },
-          },
-        },
-        _meta: APP_ONLY_META,
-      },
-      {
-        name: 'app_inspect_codex_env',
-        description: 'App-only endpoint to inspect non-secret local Codex config.toml provider info and cached models.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            codexHome: { type: 'string' },
           },
         },
         _meta: APP_ONLY_META,
@@ -628,6 +554,19 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             },
             note: { type: 'string' },
             extraRounds: { type: 'number' },
+          },
+        },
+        _meta: APP_ONLY_META,
+      },
+      {
+        name: 'app_open_workspace',
+        description: 'App-only endpoint to open a registered mission workspace directory (or reveal a file inside it) in the local OS file manager.',
+        inputSchema: {
+          type: 'object',
+          required: ['missionId'],
+          properties: {
+            missionId: { type: 'string' },
+            relativePath: { type: 'string' },
           },
         },
         _meta: APP_ONLY_META,
@@ -824,8 +763,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           );
         }
 
-        case 'save_codex_profile':
-        case 'app_save_profile': {
+        case 'save_codex_profile': {
           const providerType = (args.providerType as CodexProviderType) || 'relay';
           const useOutputSchema =
             typeof args.useOutputSchema === 'boolean'
@@ -851,14 +789,12 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           return textAndJson(`Saved Codex profile. Default is "${list.defaultProfileId}".`, list);
         }
 
-        case 'set_default_codex_profile':
-        case 'app_set_default_profile': {
+        case 'set_default_codex_profile': {
           const list = engine.setDefaultProfile(String(args.profileId));
           return textAndJson(`Default Codex profile set to "${list.defaultProfileId}".`, list);
         }
 
-        case 'set_codex_model':
-        case 'app_set_model': {
+        case 'set_codex_model': {
           const result = engine.setModel({
             missionId: typeof args.missionId === 'string' ? args.missionId : undefined,
             profileId: typeof args.profileId === 'string' ? args.profileId : undefined,
@@ -869,38 +805,6 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             result.model ? `Codex model set to "${result.model}".` : 'Codex model override cleared.',
             result,
           );
-        }
-
-        case 'app_fetch_models': {
-          const result = await engine.fetchModels({
-            profileId: typeof args.profileId === 'string' ? args.profileId : undefined,
-            baseUrl: typeof args.baseUrl === 'string' ? args.baseUrl : undefined,
-            codexHome: typeof args.codexHome === 'string' ? args.codexHome : undefined,
-            apiKeyEnv: typeof args.apiKeyEnv === 'string' ? args.apiKeyEnv : undefined,
-            providerName: typeof args.providerName === 'string' ? args.providerName : undefined,
-            providerType: args.providerType as CodexProviderType | undefined,
-          });
-          return textAndJson(result.message, result);
-        }
-
-        case 'app_inspect_codex_env': {
-          const envInfo = engine.inspectCodexEnv(
-            typeof args.codexHome === 'string' ? args.codexHome : undefined,
-          );
-          return textAndJson('ok', envInfo);
-        }
-
-        case 'app_delete_profile': {
-          const list = engine.deleteProfile(String(args.profileId));
-          return textAndJson(`Deleted Codex profile.`, list);
-        }
-
-        case 'app_set_mission_profile': {
-          const mission = engine.setMissionProfile(String(args.missionId), String(args.profileId));
-          return textAndJson(`Updated mission profile to "${mission.config.profileId}".`, {
-            missionId: mission.id,
-            profileId: mission.config.profileId,
-          });
         }
 
         case 'app_get_snapshot': {
@@ -930,6 +834,30 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             extraRounds: typeof args.extraRounds === 'number' ? args.extraRounds : undefined,
           });
           return textAndJson('ok', res);
+        }
+
+        case 'app_open_workspace': {
+          const mission = engine.store.getMission(String(args.missionId));
+          if (!mission) {
+            throw new Error(`Mission not found: ${String(args.missionId)}`);
+          }
+          const rel = typeof args.relativePath === 'string' && args.relativePath.trim()
+            ? args.relativePath.trim()
+            : undefined;
+          let target = path.resolve(mission.workspacePath);
+          if (rel) {
+            const candidate = path.resolve(target, rel);
+            const relCheck = path.relative(target, candidate);
+            if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+              throw new Error('Path escapes mission workspace.');
+            }
+            target = candidate;
+          }
+          await openInFileManager(target, Boolean(rel));
+          return textAndJson(`Opened in file manager: ${target}`, {
+            ok: true,
+            path: target,
+          });
         }
 
         default:

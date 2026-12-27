@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { fetchLiveModelsForProfile, inspectCodexEnvironment } from './codex-discovery.js';
+import { inspectCodexEnvironment } from './codex-discovery.js';
 import { CodexRunner } from './codex-runner.js';
 import { runVerificationCommand } from './git-evidence.js';
 import { ProfileManager } from './profiles.js';
@@ -89,19 +89,6 @@ export class OrchestratorEngine {
 
   setDefaultProfile(profileId: string): ProfilesConfigFile {
     return this.profiles.setDefaultProfile(profileId);
-  }
-
-  deleteProfile(profileId: string): ProfilesConfigFile {
-    return this.profiles.deleteProfile(profileId);
-  }
-
-  setMissionProfile(missionId: string, profileId: string): MissionRecord {
-    const mission = this.store.getMission(missionId);
-    if (!mission) throw new Error(`Mission not found: ${missionId}`);
-    const profile = this.profiles.resolveProfile(profileId);
-    mission.config.profileId = profile.id;
-    this.store.saveMission(mission);
-    return mission;
   }
 
   setMissionModel(missionId: string, model?: string, reasoningEffort?: string): MissionRecord {
@@ -790,30 +777,6 @@ export class OrchestratorEngine {
       ...profilesConfig,
       codexEnv,
     });
-  }
-
-  inspectCodexEnv(codexHome?: string) {
-    return inspectCodexEnvironment(codexHome);
-  }
-
-  async fetchModels(params: {
-    profileId?: string;
-    baseUrl?: string;
-    codexHome?: string;
-    apiKeyEnv?: string;
-    providerName?: string;
-    providerType?: import('./types.js').CodexProviderType;
-  }) {
-    const baseProfile = this.profiles.resolveProfile(params.profileId);
-    const effectiveProfile: CodexConnectionProfile = {
-      ...baseProfile,
-      providerName: params.providerName?.trim() || baseProfile.providerName,
-      providerType: params.providerType ?? baseProfile.providerType,
-      codexHome: params.codexHome?.trim() || baseProfile.codexHome,
-      baseUrl: params.baseUrl?.trim() || baseProfile.baseUrl,
-      apiKeyEnv: params.apiKeyEnv?.trim() || baseProfile.apiKeyEnv,
-    };
-    return fetchLiveModelsForProfile(effectiveProfile, params.baseUrl);
   }
 
   getRoundDetail(

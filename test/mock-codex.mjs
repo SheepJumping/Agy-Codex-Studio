@@ -77,6 +77,25 @@ const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 
 emit({ type: 'thread.started', thread_id: sessionId });
 emit({ type: 'turn.started' });
+if (prompt.includes('SIMULATE_SUBAGENT')) {
+  emit({ type: 'item.started', item: { type: 'collab_tool_call', tool: 'spawn_agent', new_thread_id: 'sub-thread-001', nickname: 'explorer', agent_type: 'explorer', prompt: 'Inspect the repository and make a small change.' } });
+  const codexHome = process.env.CODEX_HOME;
+  if (codexHome) {
+    const rolloutDir = path.join(codexHome, 'sessions', '2026', '12', '28');
+    fs.mkdirSync(rolloutDir, { recursive: true });
+    const rollout = [
+      { type: 'session_meta', payload: { agent_nickname: 'explorer', agent_role: 'explorer', model: 'mock-codex' } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ command: 'node -e "console.log(\'subagent\')"' }) } },
+      { type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', arguments: JSON.stringify({ patch: '*** Begin Patch\n*** Update File: src/example.ts\n*** End Patch' }) } },
+      { type: 'response_item', payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Reviewed the requested files and applied a focused change.' }] } },
+      { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Subagent finished the requested inspection.' }] } },
+      { type: 'event_msg', payload: { type: 'task_complete', last_agent_message: 'Subagent finished the requested inspection.' } },
+    ];
+    fs.writeFileSync(path.join(rolloutDir, 'rollout-2026-12-28T01-00-00-sub-thread-001.jsonl'), rollout.map((entry) => JSON.stringify(entry)).join('\n') + '\n', 'utf8');
+  }
+  emit({ type: 'item.completed', item: { type: 'collab_tool_call', tool: 'wait', receiver_thread_ids: ['sub-thread-001'], agents_states: { 'sub-thread-001': { status: 'completed', message: 'Subagent finished the requested inspection.' } }, message: 'Subagent finished the requested inspection.' } });
+  emit({ type: 'item.completed', item: { type: 'collab_tool_call', tool: 'close_agent', receiver_thread_id: 'sub-thread-001', status: 'closed' } });
+}
 if (prompt.includes('SIMULATE_RECONNECT_ERROR')) {
   emit({ type: 'error', message: 'Reconnecting... transient transport drop' });
 }

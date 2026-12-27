@@ -34,16 +34,6 @@ export interface CodexDiscoveredEnvironment {
   cachedModels: CodexModelOption[];
 }
 
-export interface LiveModelFetchResult {
-  ok: boolean;
-  source: 'live_api' | 'codex_cache';
-  providerName: string;
-  baseUrl?: string;
-  latencyMs?: number;
-  models: CodexModelOption[];
-  message: string;
-}
-
 export interface CodexConnectionProfile {
   id: string;
   name: string;
@@ -149,6 +139,35 @@ export interface TokenUsage {
   totalTokens?: number;
 }
 
+export type CodexSubagentStatus = 'spawning' | 'running' | 'completed' | 'failed' | 'closed';
+
+export interface CodexSubagentActivity {
+  id: string;
+  ts: string;
+  kind: 'command' | 'file_edit' | 'reasoning' | 'message' | 'status' | 'error';
+  title: string;
+  detail?: string;
+  status?: 'running' | 'ok' | 'warn' | 'error';
+}
+
+export interface CodexSubagentState {
+  id: string;
+  name: string;
+  role?: string;
+  model?: string;
+  prompt?: string;
+  status: CodexSubagentStatus;
+  currentActivity: string;
+  resultSummary?: string;
+  commandCount: number;
+  fileEditCount: number;
+  recentActivities: CodexSubagentActivity[];
+  rolloutTracked?: boolean;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
 export interface CodexRunState {
   status: CodexRunStatus;
   pid?: number;
@@ -171,6 +190,7 @@ export interface CodexRunState {
   incrementalTokenUsage?: TokenUsage;
   limitedUntil?: string;
   error?: string;
+  subagents?: CodexSubagentState[];
 }
 
 export interface FileChangeStat {
@@ -316,7 +336,6 @@ export interface DashboardSnapshot {
   codexEnv: CodexDiscoveredEnvironment;
   missions: MissionSummaryItem[];
   activeMission: MissionRecord | null;
-  recentEvents: TimelineEvent[];
   activeRoundEventCount: number;
 }
 

@@ -4,19 +4,15 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import {
-  CaretDown,
-  Check,
-  Cpu,
-  PlugsConnected,
-  Sparkle,
-} from '@phosphor-icons/react';
+import { CaretDown, Check, Clock, Coins, FolderSimple, Sparkle } from '@phosphor-icons/react';
 import { z } from 'zod';
-import { HeroStatusCard } from './components/HeroStatusCard';
+import { DualAgentHeader } from './components/DualAgentHeader';
 import { HumanControls } from './components/HumanControls';
-import { StepChecklist } from './components/StepChecklist';
-import { formatReasoningEffort, resolveProviderDisplayName } from './plainText';
+import { TaskQueueBar } from './components/TaskQueueBar';
+import { getWorkflowLiveStep, WorkflowStage } from './components/WorkflowStage';
+import { formatMissionMetrics, formatReasoningEffort, formatRoundMetrics, resolveProviderDisplayName } from './plainText';
 import type { DashboardSnapshot, RoundDetailPayload } from './types';
+import { StageDetailPanel } from './components/StageDetailPanel';
 
 function toFileUri(workspacePath: string, relativePath: string): string {
   const base = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -31,13 +27,18 @@ function toFileUri(workspacePath: string, relativePath: string): string {
 export function App() {
   const appRef = useRef<McpApp | null>(null);
   const reqSeqRef = useRef(0);
-  const missionMenuRef = useRef<HTMLDivElement>(null);
 
   const [connected, setConnected] = useState(false);
   const [canMessageBrain, setCanMessageBrain] = useState(false);
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>();
   const [selectedId, setSelectedId] = useState<string>();
+  const [selection, setSelection] = useState<{ missionId: string; taskId: string; round?: number }>();
+  const [inspectedStep, setInspectedStep] = useState<number>();
   const [missionMenuOpen, setMissionMenuOpen] = useState(false);
+  const missionPickerRef = useRef<HTMLDivElement>(null);
+  const [detail, setDetail] = useState<RoundDetailPayload>();
+  const [detailError, setDetailError] = useState<string>();
+  const [reload, setReload] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [syncError, setSyncError] = useState<string>();
@@ -69,7 +70,7 @@ export function App() {
   }, [callTool, selectedId]);
 
   useEffect(() => {
-    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '0.2.0' }, {});
+    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.0.0' }, {});
     appRef.current = app;
 
     app.ontoolinput = ({ arguments: args }) => {
@@ -110,35 +111,54 @@ export function App() {
     };
   }, []);
 
+  const mission = snapshot?.activeMission ?? null;
+  const missionId = mission?.id;
+  const activeTask = mission?.tasks.find((t) => t.id === mission.activeTaskId) ?? mission?.tasks.at(-1);
+  const running = activeTask?.status === 'codex_running';
+  const isLive = running || activeTask?.status === 'verifying';
+  const currentSelection = selection?.missionId === missionId ? selection : undefined;
+  const selectedTask = mission?.tasks.find((t) => t.id === currentSelection?.taskId) ?? activeTask;
+  const selectedTaskId = selectedTask?.id;
+  const snapshotRound = selectedTask?.rounds.find((r) => r.roundNumber === currentSelection?.round)
+    ?? selectedTask?.rounds.at(-1);
+  const selectedRoundNum = snapshotRound?.roundNumber;
+  const roundDetail = detail && detail.missionId === missionId && detail.taskId === selectedTaskId &&
+    detail.roundNumber === selectedRoundNum ? detail : undefined;
+  const selectedRound = roundDetail?.round ?? snapshotRound;
+  const metrics = formatRoundMetrics(selectedRound);
+  const liveStep = getWorkflowLiveStep(mission ?? undefined, selectedTask);
+  const activeSummary = snapshot?.missions.find((item) => item.id === selectedId) ??
+    snapshot?.missions.find((item) => item.id === missionId);
+
   useEffect(() => {
     if (!missionMenuOpen) return;
-    const onPointer = (e: PointerEvent) => {
-      if (!missionMenuRef.current?.contains(e.target as Node)) setMissionMenuOpen(false);
+    const onPointerDown = (event: PointerEvent) => {
+      if (!missionPickerRef.current?.contains(event.target as Node)) setMissionMenuOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMissionMenuOpen(false);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMissionMenuOpen(false);
     };
-    document.addEventListener('pointerdown', onPointer);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('pointerdown', onPointer);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
     };
   }, [missionMenuOpen]);
 
-  const mission = snapshot?.activeMission ?? null;
-  const missionId = mission?.id;
-  const activeTask = mission?.tasks.find((t) => t.id === mission.activeTaskId);
-  const isLive = activeTask?.status === 'codex_running' || activeTask?.status === 'verifying';
+  useEffect(() => { setInspectedStep(undefined); }, [missionId, selectedTaskId]);
+
   const activeProfile =
     snapshot?.profiles.find((p) => p.id === mission?.config.profileId) ??
     snapshot?.profiles.find((p) => p.id === snapshot.defaultProfileId);
   const codexEnv = snapshot?.codexEnv;
-  const activeModel = mission?.config.model ?? activeProfile?.model;
-  const activeEffort = mission?.config.reasoningEffort ?? codexEnv?.activeReasoningEffort;
-  const providerDisplayName = resolveProviderDisplayName(activeProfile, codexEnv);
-  const modelDisplay = activeModel || codexEnv?.activeModel || '跟随客户端默认';
-  const effortDisplay = formatReasoningEffort(activeEffort);
+  const run = running ? activeTask?.rounds.at(-1)?.codexRun : undefined;
+  const providerDisplayName = run?.providerName ?? resolveProviderDisplayName(activeProfile, codexEnv);
+  const modelDisplay = run?.model ?? mission?.config.model ?? activeProfile?.model ?? codexEnv?.activeModel ?? '跟随客户端默认';
+  const effortDisplay = formatReasoningEffort(
+    run?.reasoningEffort ?? mission?.config.reasoningEffort ?? codexEnv?.activeReasoningEffort,
+  );
+  const environment = [providerDisplayName, modelDisplay, effortDisplay].filter(Boolean).join(' · ');
 
   useEffect(() => {
     if (!connected) return;
@@ -156,18 +176,33 @@ export function App() {
     };
   }, [connected, refresh, isLive]);
 
-  const loadRound = useCallback(
-    async (taskId: string, roundNumber: number, eventOffset: number) => {
-      const data = await callTool('app_get_round_detail', {
-        missionId,
-        taskId,
-        roundNumber,
-        eventOffset,
-      });
-      return data as unknown as RoundDetailPayload;
-    },
-    [callTool, missionId],
-  );
+  useEffect(() => {
+    setDetailError(undefined);
+    if (!connected || !missionId || !selectedTaskId || !selectedRoundNum) {
+      setDetail(undefined);
+      return;
+    }
+    let cancelled = false;
+    const args = { missionId, taskId: selectedTaskId, roundNumber: selectedRoundNum };
+    async function loadRound() {
+      // The store pages by log line, with up to 400 events per response.
+      const events: RoundDetailPayload['events'] = [];
+      for (let eventOffset = 0; ; eventOffset += 400) {
+        const page = await callTool('app_get_round_detail', { ...args, eventOffset }) as unknown as RoundDetailPayload;
+        if (cancelled) return;
+        events.push(...page.events);
+        if (eventOffset + 400 >= page.totalEvents) {
+          setDetail({ ...page, events });
+          return;
+        }
+      }
+    }
+    void loadRound().catch((err) => {
+      if (!cancelled) setDetailError(`轮次同步失败：${err instanceof Error ? err.message : String(err)}`);
+    });
+    return () => { cancelled = true; };
+  }, [connected, callTool, missionId, selectedTaskId, selectedRoundNum, snapshot?.activeRoundEventCount,
+    snapshotRound?.evidence.collectedAt, snapshotRound?.review?.reviewedAt, snapshotRound?.codexRun.finishedAt, reload]);
 
   async function runAction(fn: () => Promise<unknown>): Promise<boolean> {
     setBusy(true);
@@ -184,10 +219,6 @@ export function App() {
     }
   }
 
-  function invokeTool(name: string, args: Record<string, unknown>): Promise<boolean> {
-    return runAction(() => callTool(name, args));
-  }
-
   async function handleOpenFile(relativePath: string) {
     const app = appRef.current;
     if (!app || !mission) return;
@@ -199,189 +230,152 @@ export function App() {
         } as unknown as Parameters<typeof app.request>[0],
         z.object({ isError: z.boolean().optional() }).passthrough(),
       );
-      if (res.isError) throw new Error(relativePath);
+      if (res.isError) {
+        await callTool('app_open_workspace', { missionId: mission.id, relativePath });
+      }
       setError(undefined);
-    } catch (err) {
-      setError(`无法打开文件：${err instanceof Error ? err.message : String(err)}`);
+    } catch {
+      try {
+        await callTool('app_open_workspace', { missionId: mission.id, relativePath });
+        setError(undefined);
+      } catch (fallbackErr) {
+        setError(`无法打开文件：${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}`);
+      }
     }
   }
 
+  async function handleOpenWorkspace() {
+    if (!missionId) return;
+    try {
+      await callTool('app_open_workspace', { missionId });
+      setError(undefined);
+    } catch (err) {
+      setError(`无法打开项目目录：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const stopCodex = () => runAction(() => callTool('app_cancel_codex', {
+    missionId,
+    taskId: activeTask?.id,
+    reason: '用户从工作台中止执行',
+  }));
+
   return (
-    <div className="workbench">
+    <div className="app-shell">
       <header className="topbar">
-        <div className="topbar-left">
-          <div className="brand-badge" aria-hidden="true">
-            <Sparkle size={13} weight="fill" />
-          </div>
-          <span className="brand-name">Agy-Codex-Studio</span>
-
+        <div className="brand-group">
+          <div className="brand-mark" aria-hidden="true"><Sparkle size={16} weight="fill" /></div>
+          <span className="brand-title">Agy-Codex-Studio</span>
           {snapshot && snapshot.missions.length > 0 && (
-            <div ref={missionMenuRef} className="popover-anchor mission-picker">
-              <button
-                type="button"
-                className={`mission-trigger ${missionMenuOpen ? 'is-open' : ''}`}
-                disabled={busy}
-                aria-expanded={missionMenuOpen}
-                onClick={() => setMissionMenuOpen((v) => !v)}
-                title={mission?.title}
-              >
-                <span className="mission-trigger-text">{mission?.title ?? '选择任务'}</span>
-                <CaretDown size={11} className="chip-caret" />
+            <div className="mission-picker" ref={missionPickerRef}>
+              <button type="button" className="mission-trigger" aria-label="切换任务" aria-haspopup="listbox"
+                aria-expanded={missionMenuOpen} disabled={busy} onClick={() => setMissionMenuOpen((open) => !open)}>
+                <span className={`dot mission-live-dot ${activeSummary?.status ?? ''} ${activeSummary?.status === 'running' ? 'pulse' : ''}`} />
+                <span className="mission-trigger-title" title={activeSummary?.title}>{activeSummary?.title ?? '选择任务'}</span>
+                <span className="mission-trigger-count">{activeSummary ? `${activeSummary.completedTasks}/${activeSummary.totalTasks}` : ''}</span>
+                <CaretDown className={missionMenuOpen ? 'mission-caret open' : 'mission-caret'} size={14} weight="bold" />
               </button>
-
-              {missionMenuOpen && (
-                <div className="floating-menu mission-menu" role="listbox" aria-label="切换任务">
-                  <div className="menu-header">
-                    <span className="menu-title">任务列表</span>
-                    <span className="count-pill">{snapshot.missions.length}</span>
-                  </div>
-                  <div className="menu-list">
-                    {snapshot.missions.map((m) => {
-                      const selected = m.id === missionId;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          className={`menu-option ${selected ? 'is-selected' : ''}`}
-                          onClick={() => {
-                            setSelectedId(m.id);
-                            setMissionMenuOpen(false);
-                            setError(undefined);
-                          }}
-                        >
-                          <div className="option-text">
-                            <span className="option-name">{m.title}</span>
-                            <span className="option-desc">
-                              已完成 {m.completedTasks}/{m.totalTasks} 步 ·{' '}
-                              {m.status === 'completed'
-                                ? '已完成'
-                                : m.status === 'needs_human'
-                                  ? '待确认'
-                                  : '进行中'}
-                            </span>
-                          </div>
-                          {selected && <Check size={14} weight="bold" className="option-check" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+              {missionMenuOpen && <div className="mission-menu" role="listbox" aria-label="任务列表">
+                {snapshot.missions.map((item) => {
+                  const selected = item.id === (selectedId ?? missionId);
+                  const statusLabel = item.status === 'completed' ? '已完成' : item.status === 'cancelled' ? '已中止' : item.status === 'needs_human' ? '待确认' : '进行中';
+                  const folder = item.workspacePath.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).at(-1) || item.workspacePath;
+                  return <button key={item.id} type="button" role="option" aria-selected={selected} className={`mission-option ${selected ? 'selected' : ''}`}
+                    onClick={() => { setSelectedId(item.id); setSelection(undefined); setInspectedStep(undefined); setError(undefined); setMissionMenuOpen(false); }}>
+                    <span className="mission-option-main"><strong>{item.title}</strong>{selected && <Check size={16} weight="bold" aria-hidden="true" />}</span>
+                    <span className="mission-option-meta"><span className={`mission-status ${item.status}`}><i />{statusLabel}</span><span>{item.completedTasks}/{item.totalTasks} 步</span><span className="mission-folder" title={item.workspacePath}>{folder}</span></span>
+                  </button>;
+                })}
+              </div>}
             </div>
           )}
         </div>
-
-        <div className="topbar-right">
-          <div
-            className="env-readonly-pill"
-            title={`自动跟随本机 Codex 客户端：${providerDisplayName} · ${modelDisplay}${effortDisplay ? ` · ${effortDisplay}` : ''}（如需更换模型或强度，直接在对话里说明即可）`}
+        <div className="topbar-meta">
+          <span
+            className="pill environment"
+            title={`自动跟随本机 Codex 客户端：${environment}。如需覆盖模型或推理强度，请直接在对话中说明。`}
           >
-            <span className={`env-live-dot ${isLive ? 'is-live' : ''}`} />
-            <span className="env-pill-provider">{providerDisplayName}</span>
-            <span className="env-pill-sep">·</span>
-            <span className="env-pill-model">{modelDisplay}</span>
+            <span className={`dot env-dot ${running ? 'pulse' : ''}`} />
+            <span className="env-provider">{providerDisplayName}</span>
+            <span className="env-sep" aria-hidden="true">·</span>
+            <span className="env-model">{modelDisplay}</span>
             {effortDisplay && (
               <>
-                <span className="env-pill-sep">·</span>
-                <span className="env-pill-effort">{effortDisplay}</span>
+                <span className="env-sep" aria-hidden="true">·</span>
+                <span className="env-effort">{effortDisplay}</span>
               </>
             )}
-          </div>
+          </span>
+          <button type="button" className="btn topbar-refresh-btn" disabled={!connected || busy}
+            onClick={() => { void refresh(); setReload((n) => n + 1); }}>
+            刷新
+          </button>
         </div>
       </header>
 
-      {(error || syncError) && (
-        <div className="error-strip" role="alert">
-          {error ?? syncError}
-        </div>
+      {(error || syncError || detailError) && (
+        <div className="error-strip" role="alert">{error ?? syncError ?? detailError}</div>
       )}
 
-      <main className="canvas" key={missionId ?? 'empty'}>
-        <div className="canvas-column">
-          {mission && snapshot ? (
-            <>
-              <HeroStatusCard
-                mission={mission}
-                task={activeTask}
-                providerName={providerDisplayName}
-                modelDisplay={modelDisplay}
-                effortDisplay={effortDisplay}
-                canMessageBrain={canMessageBrain}
-                busy={busy}
-                onStop={() =>
-                  void invokeTool('app_cancel_codex', {
-                    missionId,
-                    taskId: activeTask?.id,
-                    reason: '用户从工作台中止执行',
-                  })
-                }
-                onDecision={(action) => {
-                  if (!activeTask) return;
-                  void runAction(async () => {
-                    if (action === 'message') {
-                      const text = `请接手处理「${activeTask.title}」当前遇到的阻塞并继续推进。`;
-                      const res = await appRef.current!.sendMessage({
-                        role: 'user',
-                        content: [{ type: 'text', text }],
-                      });
-                      if (res.isError) throw new Error('未能把消息发送给反重力');
-                      return;
-                    }
-                    const args = { missionId, taskId: activeTask.id };
-                    await callTool('app_human_action', {
-                      ...args,
-                      action,
-                      extraRounds: action === 'extend_rounds' ? 2 : undefined,
-                    });
-                    if (action === 'extend_rounds') {
-                      await callTool('app_human_action', { ...args, action: 'add_note_rework' });
-                    }
-                  });
-                }}
+      {mission && <div className="project-context">
+        <button
+          type="button"
+          className="project-path"
+          onClick={() => void handleOpenWorkspace()}
+          title={`点击在文件管理器中打开项目目录：${mission.workspacePath}`}
+        >
+          <FolderSimple size={14} weight="regular" aria-hidden="true" />
+          <span>{mission.workspacePath}</span>
+        </button>
+        <span className="project-metrics" title={metrics ?? formatMissionMetrics(mission)}>
+          {(metrics ?? formatMissionMetrics(mission))?.split(' · ').map((part, index) => <span key={index}>{part.includes('耗时') ? <Clock size={13} aria-hidden="true" /> : <Coins size={13} aria-hidden="true" />}{part}</span>)}
+        </span>
+      </div>}
+
+      <main className="main-scroll" key={missionId}>
+        {!mission ? (
+          <div className="empty-state">
+            <WorkflowStage />
+            <strong>{snapshot ? '欢迎使用 Agy-Codex-Studio' : '正在连接工作台…'}</strong>
+            {snapshot && <span>在对话中描述开发需求，即可在这里跟踪任务、查看改动和验收结果。</span>}
+          </div>
+        ) : (
+          <>
+            <DualAgentHeader
+              mission={mission}
+              activeTask={activeTask}
+              providerName={providerDisplayName}
+              model={modelDisplay}
+              effort={effortDisplay}
+              onStopCodex={stopCodex}
+              stopping={busy}
+            />
+
+            <div className="linked-flow">
+              <TaskQueueBar
+                tasks={mission.tasks}
+                selectedTaskId={selectedTaskId}
+                maxRounds={mission.config.maxRoundsPerTask}
+                onSelectTask={(taskId) => { setSelection({ missionId: mission.id, taskId }); setInspectedStep(undefined); }}
               />
-              <StepChecklist
-                mission={mission}
-                eventCount={snapshot.activeRoundEventCount}
-                loadRound={loadRound}
-                onOpenFile={handleOpenFile}
-              />
-            </>
-          ) : (
-            <section className="empty-editorial">
-              <div className="empty-orb" aria-hidden="true">
-                <Sparkle size={22} weight="duotone" />
-              </div>
-              <h1>{snapshot ? '反重力主脑 × Codex 执行台已就绪' : '正在连接工作台…'}</h1>
-              {snapshot && (
-                <>
-                  <p>
-                    在对话中描述你想完成的功能或修复，反重力会拆解清晰步骤、派给 Codex 编码并逐项验收；所有过程都会在这里一目了然呈现。
-                  </p>
-                  <div className="empty-env-pills">
-                    <span className="empty-pill">
-                      <PlugsConnected size={13} />
-                      当前服务商：{providerDisplayName}
-                    </span>
-                    <span className="empty-pill">
-                      <Cpu size={13} />
-                      当前模型：{modelDisplay}
-                      {effortDisplay ? ` · ${effortDisplay}` : ''}
-                    </span>
-                  </div>
-                  <p className="empty-tip">
-                    自动兼容中转站与官方直连，默认跟随客户端模型；如需指定模型，直接在对话里说明即可。
-                  </p>
-                </>
-              )}
-            </section>
-          )}
-        </div>
+              <WorkflowStage mission={mission} activeTask={selectedTask} inspectedStep={inspectedStep}
+                onSelectStep={setInspectedStep} />
+              {selectedTask && <StageDetailPanel task={selectedTask} round={selectedRound}
+                detail={roundDetail} step={inspectedStep ?? liveStep} liveStep={liveStep}
+                onFollow={() => setInspectedStep(undefined)}
+                onSelectRound={(round) => setSelection({ missionId: mission.id, taskId: selectedTask.id, round })}
+                onOpenFile={handleOpenFile} />}
+            </div>
+          </>
+        )}
       </main>
 
       {mission && activeTask && (
         <HumanControls
-          key={activeTask.id}
+          key={`${mission.id}-${activeTask.id}`}
           task={activeTask}
+          maxRounds={mission.config.maxRoundsPerTask}
+          onStopCodex={stopCodex}
           busy={busy}
           canMessageBrain={canMessageBrain}
           onAction={(action, note) =>
@@ -397,12 +391,15 @@ export function App() {
                 if (res.isError) throw new Error('未能把消息发送给反重力');
                 return;
               }
+              const args = { missionId, taskId: activeTask.id, note: note || undefined };
               await callTool('app_human_action', {
-                missionId,
-                taskId: activeTask.id,
+                ...args,
                 action,
-                note: note || undefined,
+                extraRounds: action === 'extend_rounds' ? 2 : undefined,
               });
+              if (action === 'extend_rounds') {
+                await callTool('app_human_action', { ...args, action: 'add_note_rework' });
+              }
             })
           }
         />

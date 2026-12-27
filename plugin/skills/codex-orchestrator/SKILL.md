@@ -37,6 +37,11 @@ profiles (Relay / Official), and review rounds are managed by the
 5. **Respect the circuit breaker.** Default limit is `maxRoundsPerTask = 3`.
    When `submit_review` returns `circuit_breaker_triggered: true`, STOP looping
    immediately and report the remaining blockers and options to the user.
+6. **Keep the codebase lean on every review.** During every review round,
+   explicitly audit for redundant files, leftover temp/debug artifacts, stale
+   docs/comments, dead code/CSS, unused exports, and obsolete tools. Never
+   approve a task that leaves unused baggage behind — require cleanup (or clean
+   it up) to preserve plugin stability and runtime efficiency.
 
 ## Step-by-Step Workflow
 
@@ -83,13 +88,18 @@ Once `wait_for_codex` returns `finished: true`:
    `read_file` directly on the modified files in the workspace.
 5. Check every item in `task.acceptanceCriteria`, edge cases, error handling,
    and unintended changes.
+6. **Mandatory Hygiene & Redundancy Audit**: Inspect `filesChanged`, touched
+   directories, and docs for orphaned/temp files, dead code or unused CSS
+   selectors, unreferenced exports/types/MCP tools, and outdated documentation
+   from replaced features. If any redundancy remains, either request deletion in
+   `changes_requested` issues or remove it before approving.
 
 ### Step 4: Submit Structured Review Verdict
 Call `submit_review({ missionId, taskId, verdict, summary, criteriaResults, issues, autoDispatchRework: true })`:
 
 - **Pass (`verdict: "approved"`)**: Only when ALL acceptance criteria pass,
-  verification commands pass (if configured), and there are zero `blocker` or
-  `major` issues.
+  verification commands pass (if configured), the hygiene & redundancy audit is
+  clean, and there are zero `blocker` or `major` issues.
   - Check `nextTask` in the response: if another subtask is queued, loop back to
     **Step 2** for `nextTask.id`. If `nextTask` is `null`, the mission is
     complete — summarize the final outcome and changed files for the user.

@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { captureGitBaseline, collectGitEvidence, killProcessTree, type GitBaseline } from './git-evidence.js';
 import { CODEX_REPORT_SCHEMA } from './prompts.js';
+import { extractSubagentCollabUpdate, SubagentRolloutTracker, type SubagentCollabUpdate } from './subagent-tracker.js';
+import { resolveCodexHomeDir } from './codex-discovery.js';
 import { makeId, type OrchestratorStore } from './store.js';
 import type {
   CodexConnectionProfile,
@@ -15,6 +17,7 @@ import type {
   TaskRecord,
   TimelineEvent,
   TokenUsage,
+  CodexSubagentState,
 } from './types.js';
 
 export interface ParsedCodexEvent {
@@ -25,6 +28,7 @@ export interface ParsedCodexEvent {
   turnCompleted?: boolean;
   errorMessage?: string;
   timelineEvent?: TimelineEvent;
+  subagentUpdate?: SubagentCollabUpdate;
 }
 
 /**
@@ -97,6 +101,10 @@ export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
   }
 
   const type = typeof obj.type === 'string' ? obj.type : '';
+
+  const collabItem = (obj.item && typeof obj.item === 'object' ? obj.item : obj) as Record<string, unknown>;
+  const subagentUpdate = extractSubagentCollabUpdate(type, collabItem);
+  if (subagentUpdate) return { subagentUpdate, timelineEvent: subagentUpdate.timelineEvent };
 
   if (type === 'thread.started' || type === 'session.started') {
     const sid =
@@ -497,6 +505,7 @@ export interface DispatchOptions {
 export class CodexRunner {
   private readonly store: OrchestratorStore;
   private readonly activeProcesses = new Map<string, ChildProcess>();
+  private readonly subagentTrackers = new Map<string, SubagentRolloutTracker>();
   private readonly overrideBin?: string;
 
   constructor(store: OrchestratorStore, overrideBin?: string) {
@@ -811,6 +820,14 @@ export class CodexRunner {
         this.store.saveMission(mission);
       }, 300);
     };
+    const tracker = new SubagentRolloutTracker({
+      codexHome: resolveCodexHomeDir(profile.codexHome),
+      onUpdate: (subagents: CodexSubagentState[]) => {
+        round.codexRun.subagents = subagents;
+        scheduleSave();
+      },
+    });
+    this.subagentTrackers.set(key, tracker);
 
     const handleParsedLine = (line: string) => {
       const parsed = parseCodexJsonLine(line);
@@ -866,6 +883,10 @@ export class CodexRunner {
       if (parsed.timelineEvent) {
         this.store.appendEvent(eventsFile, parsed.timelineEvent);
       }
+      if (parsed.subagentUpdate) {
+        tracker.applyCollabUpdate(parsed.subagentUpdate);
+        round.codexRun.subagents = tracker.getSnapshot();
+      }
       scheduleSave();
     };
 
@@ -902,6 +923,8 @@ export class CodexRunner {
     });
 
     const finalizeAttempt = async (exitCode: number | null, spawnErr?: Error) => {
+      tracker.stop();
+      this.subagentTrackers.delete(key);
       if (saveThrottleTimer) {
         clearTimeout(saveThrottleTimer);
         saveThrottleTimer = null;
@@ -1068,6 +1091,8 @@ export class CodexRunner {
     if (!child) {
       return false;
     }
+
+    this.subagentTrackers.get(key)?.stop();
 
     if (latestRound) {
       latestRound.codexRun.status = 'cancelled';

@@ -9,6 +9,8 @@ import {
   OrchestratorEngine,
   inspectCodexEnvironment,
   parseCodexJsonLine,
+  parseCodexRolloutLine,
+  SubagentRolloutTracker,
   parseRateLimitReset,
 } from '../dist/server.mjs';
 
@@ -69,6 +71,101 @@ test('parseCodexJsonLine parses session, commands, file edits, and token usage',
     parseCodexJsonLine('WARNING: failed to clean up stale arg0 temp dirs: access denied'),
     null,
   );
+});
+
+test('L1 parser extracts readable collab events and subagent IDs', () => {
+  const parsed = parseCodexJsonLine(JSON.stringify({
+    type: 'item.completed',
+    item: { type: 'collab_tool_call', tool: 'spawn_agent', new_thread_id: 'sub-thread-001', nickname: 'explorer', agent_type: 'explorer', prompt: 'Inspect source files' },
+  }));
+  assert.equal(parsed?.subagentUpdate?.tool, 'spawn_agent');
+  assert.deepEqual(parsed?.subagentUpdate?.ids, ['sub-thread-001']);
+  assert.equal(parsed?.subagentUpdate?.prompt, 'Inspect source files');
+  assert.equal(parsed?.timelineEvent?.title, 'Subagent spawn agent');
+  assert.deepEqual(parsed?.timelineEvent?.meta?.subagentIds, ['sub-thread-001']);
+});
+
+test('L1 wait preserves each subagent status and result message independently', () => {
+  const update = parseCodexJsonLine(JSON.stringify({
+    type: 'item.completed',
+    item: {
+      type: 'collab_tool_call',
+      tool: 'wait',
+      agents_states: {
+        'sub-1': { status: 'completed', message: 'Report A' },
+        'sub-2': { status: 'running', message: 'Still working on B' },
+      },
+    },
+  }))?.subagentUpdate;
+  assert.deepEqual(update?.agentUpdates, {
+    'sub-1': { status: 'completed', message: 'Report A' },
+    'sub-2': { status: 'running', message: 'Still working on B' },
+  });
+
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-agent-map-'));
+  const tracker = new SubagentRolloutTracker({ codexHome, onUpdate: () => {} });
+  try {
+    assert.ok(update);
+    tracker.applyCollabUpdate(update);
+    const byId = Object.fromEntries(tracker.getSnapshot().map((agent) => [agent.id, agent]));
+    assert.equal(byId['sub-1'].status, 'completed');
+    assert.equal(byId['sub-1'].resultSummary, 'Report A');
+    assert.equal(byId['sub-2'].status, 'running');
+    assert.equal(byId['sub-2'].resultSummary, 'Still working on B');
+  } finally {
+    tracker.stop();
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
+test('L2 parser handles session metadata, tools, reasoning, messages, and completion', () => {
+  const parse = (payload, type = 'response_item') => parseCodexRolloutLine(JSON.stringify({ type, payload }));
+  const meta = parse({ agent_nickname: 'explorer', agent_role: 'researcher', model: 'mock' }, 'session_meta');
+  assert.equal(meta?.name, 'explorer');
+  assert.equal(meta?.role, 'researcher');
+  assert.equal(meta?.model, 'mock');
+  const command = parse({ type: 'function_call', name: 'exec_command', arguments: '{"command":"npm test"}' });
+  assert.equal(command?.isCommand, true);
+  assert.match(command?.title ?? '', /npm test/);
+  const edit = parse({ type: 'custom_tool_call', name: 'apply_patch', arguments: JSON.stringify({ patch: '*** Begin Patch\n*** Update File: src/file.ts\n*** End Patch' }) });
+  assert.equal(edit?.isFileEdit, true);
+  assert.match(edit?.title ?? '', /file.ts/);
+  assert.equal(parse({ type: 'reasoning', summary: [{ text: 'Thinking carefully' }] })?.kind, 'reasoning');
+  assert.equal(parse({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] })?.resultSummary, 'Done');
+  const complete = parse({ type: 'task_complete', last_agent_message: 'Finished' }, 'event_msg');
+  assert.equal(complete?.completed, true);
+  assert.equal(complete?.resultSummary, 'Finished');
+});
+
+test('E2E tracks L1 and L2 subagent state without leaking filesystem paths', async () => {
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-subagent-data-'));
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-isolated-home-'));
+  try {
+    const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+    engine.saveProfile({ id: 'subagent-test', name: 'Subagent test', providerType: 'relay', codexHome, useOutputSchema: false, reworkStrategy: 'always_fresh' }, true);
+    const mission = engine.createMission({ title: 'Subagent tracking', goal: 'SIMULATE_SUBAGENT', workspacePath: workspaceDir, tasks: [{ title: 'Track child agent', description: 'SIMULATE_SUBAGENT' }] });
+    const task = mission.tasks[0];
+    await engine.dispatchCodex({ missionId: mission.id, taskId: task.id, instructions: 'SIMULATE_SUBAGENT' });
+    const result = await engine.waitForCodex(mission.id, task.id, 30);
+    assert.equal(result.finished, true);
+    const state = result.codexRun?.subagents?.[0];
+    assert.ok(state);
+    assert.equal(state.name, 'explorer');
+    assert.equal(state.role, 'explorer');
+    assert.equal(state.prompt, 'Inspect the repository and make a small change.');
+    assert.equal(state.status, 'closed');
+    assert.match(state.resultSummary ?? '', /finished the requested inspection/i);
+    assert.equal(state.rolloutTracked, true);
+    assert.ok(state.commandCount >= 1);
+    assert.ok(state.fileEditCount >= 1);
+    assert.ok(state.recentActivities.length >= 2);
+    assert.doesNotMatch(JSON.stringify(state), /agy-codex-isolated-home|[A-Z]:\\Users\\|\\\\Users\\/i);
+  } finally {
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  }
 });
 
 test('E2E loop: Dispatch R1 -> Independent Verify Fails -> Brain Rejects -> Auto-Resume R2 -> Verify Passes -> Approve -> Advance Queue', async () => {

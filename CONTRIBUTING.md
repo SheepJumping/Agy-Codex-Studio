@@ -15,7 +15,9 @@
 │   ├── server/                        # MCP Server (Node.js ESM)
 │   │   ├── index.ts                   # Stdio 入口、MCP 工具与 ui:// 资源注册
 │   │   ├── engine.ts                  # 核心编排引擎（任务队列、审查闭环、熔断、人工干预）
+│   │   ├── codex-discovery.ts         # 本机 Codex 配置/模型缓存自动识别（不读取密钥）
 │   │   ├── codex-runner.ts            # Codex CLI 进程管理、JSONL 解析、中转站自动降级
+│   │   ├── subagent-tracker.ts        # Codex 子代理 L1 编排解析 + L2 rollout 增量追踪
 │   │   ├── profiles.ts                # Relay / Official 连接通道持久化管理
 │   │   ├── git-evidence.ts            # 真实 Git status/diff 快照与独立校验命令运行器
 │   │   ├── prompts.ts                 # 派单与返工 Prompt 组装、Output Schema
@@ -25,6 +27,7 @@
 │       ├── app.html
 │       ├── main.tsx
 │       ├── App.tsx
+│       ├── plainText.ts               # 大白话文案映射、里程碑与耗时/Token 指标格式化
 │       ├── styles.css
 │       └── components/
 ├── plugin/                            # 插件静态模板（不含任何本机路径）
@@ -88,6 +91,7 @@ npm run pack:release
 | `list_codex_profiles` | 列出所有中转站 / 官方连接通道 |
 | `save_codex_profile` | 新增或更新连接通道配置 |
 | `set_default_codex_profile` | 切换全局默认通道 |
+| `set_codex_model` | 按对话要求指定或清空 Codex 模型与推理强度 |
 
 ### 面板专用工具 (`visibility: ["app"]`)
-`app_get_snapshot`、`app_get_round_detail`、`app_cancel_codex`、`app_human_action`、`app_save_profile`、`app_set_default_profile`、`app_delete_profile`、`app_set_mission_profile`。
+`app_get_snapshot`、`app_get_round_detail`、`app_cancel_codex`、`app_human_action`、`app_open_workspace`。

@@ -175,20 +175,4 @@ export class ProfileManager {
     this.persist();
     return { ...record };
   }
-
-  deleteProfile(profileId: string): ProfilesConfigFile {
-    const target = this.config.profiles.find((p) => p.id === profileId);
-    if (!target) {
-      throw new Error(`Profile not found: ${profileId}`);
-    }
-    if (target.builtIn) {
-      throw new Error(`Built-in profile "${profileId}" cannot be deleted (you can still edit its settings).`);
-    }
-    this.config.profiles = this.config.profiles.filter((p) => p.id !== profileId);
-    if (this.config.defaultProfileId === profileId) {
-      this.config.defaultProfileId = this.config.profiles[0]?.id ?? 'relay-compat';
-    }
-    this.persist();
-    return this.list();
-  }
 }

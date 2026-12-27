@@ -1,76 +1,76 @@
 import { useState } from 'react';
-import { ArrowClockwise, PaperPlaneTilt } from '@phosphor-icons/react';
 import type { TaskRecord } from '../types';
 
 interface Props {
   task: TaskRecord;
+  maxRounds: number;
   busy: boolean;
   canMessageBrain: boolean;
-  onAction: (action: 'add_note_rework' | 'message', note: string) => Promise<boolean>;
+  onStopCodex: () => void;
+  onAction: (
+    action: 'extend_rounds' | 'force_approve' | 'add_note_rework' | 'message',
+    note: string,
+  ) => Promise<boolean>;
 }
 
-export function HumanControls({ task, busy, canMessageBrain, onAction }: Props) {
+export function HumanControls({ task, maxRounds, busy, canMessageBrain, onStopCodex, onAction }: Props) {
   const [note, setNote] = useState('');
-  const isRunning = task.status === 'codex_running' || task.status === 'verifying';
+  const isRunning = task.status === 'codex_running';
+  const isBlocked = task.status === 'blocked_max_rounds';
+  const canEdit = !isRunning && task.status !== 'verifying';
 
   async function trigger(action: Parameters<Props['onAction']>[0]) {
-    if (await onAction(action, note.trim())) {
-      setNote('');
-    }
+    if (await onAction(action, note.trim())) setNote('');
   }
 
-  if (isRunning && !canMessageBrain) return null;
-
   return (
-    <footer className="composer-dock">
-      <div className="composer-inner">
-        <form
-          className="composer-box"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!note.trim()) return;
-            void trigger(isRunning ? 'message' : 'add_note_rework');
-          }}
-        >
+    <footer className="human-bar">
+      {isBlocked && (
+        <div className="pill danger">
+          已达 {task.currentRound}/{maxRounds} 轮上限，请选择人工处置
+        </div>
+      )}
+      <div className="human-row">
+        <span className="muted" title={task.title}>当前任务 #{task.index + 1}</span>
+        {(canMessageBrain || canEdit) && (
           <input
+            className="note-input"
             type="text"
-            className="composer-input"
-            disabled={busy}
             value={note}
             onChange={(e) => setNote(e.target.value)}
-            aria-label="补充要求或给反重力的指令"
-            placeholder={
-              isRunning
-                ? '想补充说明？输入后直接发给反重力主脑…'
-                : '输入补充要求，可派回 Codex 修改或发给反重力…'
-            }
+            aria-label="人工指导意见"
+            placeholder={canEdit ? '输入指导意见或补充要求…' : '输入给主脑的指令…'}
+            disabled={busy}
           />
-          <div className="composer-btns">
-            {!isRunning && (
-              <button
-                type="submit"
-                className="btn-solid sm"
-                disabled={busy || !note.trim()}
-                title="把你的补充意见直接派回给 Codex 修改"
-              >
-                <ArrowClockwise size={13} />
-                <span>派回 Codex</span>
+        )}
+        {isRunning && (
+          <button type="button" className="btn danger" onClick={onStopCodex} disabled={busy}>
+            中止 Codex
+          </button>
+        )}
+        {canEdit && (
+          <>
+            {isBlocked && (
+              <button type="button" className="btn primary" onClick={() => trigger('extend_rounds')} disabled={busy}>
+                +2 轮继续
               </button>
             )}
-            {canMessageBrain && (
-              <button
-                type="button"
-                className="btn-ghost sm"
-                disabled={busy}
-                onClick={() => void trigger('message')}
-                title="把消息发送到当前对话里的反重力主脑"
-              >
-                <PaperPlaneTilt size={13} />
-                <span>发给反重力</span>
+            <button type="button" className="btn warning" disabled={busy || !note.trim()}
+              onClick={() => trigger('add_note_rework')}>
+              派回 Codex 修改
+            </button>
+            {task.status !== 'approved' && (
+              <button type="button" className="btn success" onClick={() => trigger('force_approve')} disabled={busy}>
+                人工强制通过
               </button>
             )}
-          </div>
-        </form>
+          </>
+        )}
+        {canMessageBrain && (
+          <button type="button" className="btn" onClick={() => trigger('message')} disabled={busy}>
+            发给主脑
+          </button>
+        )}
       </div>
     </footer>
   );

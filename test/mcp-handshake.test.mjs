@@ -67,12 +67,14 @@ test('MCP stdio server responds to initialize, tools/list (with MCP App metadata
     assert.equal(openDash._meta?.ui?.resourceUri, 'ui://agy-codex/dashboard.html');
     assert.equal(openDash._meta?.['com.google.antigravity/ui']?.entrypoints?.length, 2);
 
-    const appSnap = tools.find((t) => t.name === 'app_get_snapshot');
-    assert.deepEqual(appSnap._meta?.ui?.visibility, ['app']);
+    for (const appToolName of ['app_get_snapshot', 'app_get_round_detail', 'app_cancel_codex', 'app_human_action', 'app_open_workspace']) {
+      const tool = tools.find((t) => t.name === appToolName);
+      assert.deepEqual(tool?._meta?.ui?.visibility, ['app'], `${appToolName} must be app-only`);
+    }
 
     assert.ok(tools.some((t) => t.name === 'set_codex_model'), 'set_codex_model must be model-visible');
-    const appSetModel = tools.find((t) => t.name === 'app_set_model');
-    assert.deepEqual(appSetModel?._meta?.ui?.visibility, ['app']);
+    assert.ok(!tools.some((t) => t.name === 'app_fetch_models'), 'legacy app_fetch_models should stay removed');
+    assert.ok(!tools.some((t) => t.name === 'app_save_profile'), 'legacy app_save_profile should stay removed');
 
     const resResp = await rpc(3, 'resources/read', { uri: 'ui://agy-codex/dashboard.html' });
     const content = resResp.result.contents[0];
