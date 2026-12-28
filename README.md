@@ -1,136 +1,175 @@
+<div align="center">
+
+<img src="./plugin/assets/logo.svg" alt="Agy-Codex-Studio Logo" width="68" height="68" />
+
 # Agy-Codex-Studio
 
-**Antigravity 做主脑，Codex CLI 做执行人** —— 面向 Antigravity 的原生双 Agent 协同开发工作台插件（内置实时可视化面板、中转站/官方双通道管理、真实 Diff 与测试独立验收、自动打回返工闭环）。
+**让 Antigravity 掌舵规划与独立验收，让 Codex CLI 专注落地与精准返工**  
+*面向 Antigravity 的原生双 Agent 协同工作台 —— 看得见每一步、验得真每一行、兜得住每一轮*
+
+[![Release](https://img.shields.io/github/v/release/SheepJumping/Agy-Codex-Studio?style=flat-square&color=2866cc)](https://github.com/SheepJumping/Agy-Codex-Studio/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-08704f?style=flat-square)](./LICENSE)
+[![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![MCP App](https://img.shields.io/badge/Antigravity-MCP%20App-6366f1?style=flat-square)](./CONTRIBUTING.md)
+
+[全新工作流](#一为什么需要这种双-agent-工作流) · [界面实拍](#二6-站动效工作流--实拍展示) · [核心特性](#三核心特性一览) · [快速安装](#四快速开始) · [常见问题](#六常见问题)
+
+<br />
+
+<img src="./docs/images/workflow-6-stages.gif" alt="Agy-Codex-Studio 6 站动物工坊动态协作流演示" width="900" />
+
+<sub>▲ 6 站「动物工坊」实时协作流：规划拆解 → 派单交接 → Codex 制作（含子代理帮手）→ 独立采证 → 主脑审查 → 打回返工 / 验收交付</sub>
+
+</div>
 
 ---
 
-## 为什么做 Agy-Codex-Studio？
+## 一、为什么需要这种双 Agent 工作流？
 
-同时使用 Antigravity 和 Codex CLI 开发时，最常见的三个痛点：
-1. **来回复制粘贴**：需求拆解、改完复查、把 Bug 贴回给 Codex，全靠人工搬运。
-2. **黑盒焦虑**：不知道主脑和 Codex 此刻各自卡在哪一步、执行了什么命令、改了哪些文件。
-3. **虚假通过与死循环**：Codex 口头说“已修好”但实际测试没过；或者连续修错几轮无限烧 Token。
+同时使用 Antigravity 和 Codex CLI 写代码时，最耗心力的往往不是写代码本身，而是**人与两个 Agent 之间的协调摩擦**：
 
-**Agy-Codex-Studio** 用一套原生插件闭环解决这三个问题：
-- **Antigravity（主脑 Brain）**：拆解有序子任务与验收标准 → 派单 → 独立核验真实 `git diff` 与校验命令退出码 → 验收通过或出具结构化审查单打回返工。
-- **Codex CLI（执行人 Executor）**：在工作区落地代码，实时流式输出命令与改动，并在验收不通过时按审查单精准修复。
-- **实时可视化工作台**：直接嵌入 Antigravity 侧边栏与左侧全局导航栏，双方状态、轮次历史、改动文件一键跳转、人工随时叫停一目了然；内置 **3 轮熔断保护**，防止无限返工。
-
-```mermaid
-flowchart LR
-    U["用户提出需求"] --> B["Antigravity 主脑\n拆解子任务 + 验收标准"]
-    B --> D["派发 Codex 执行\n(Relay / Official 通道)"]
-    D --> C["Codex CLI\n修改代码 + 实时事件流"]
-    C --> V["独立采证层\n真实 git diff + 测试校验"]
-    V --> R["Antigravity 主脑审查\n核对每条验收标准"]
-    R -- "通过 (approved)" --> N["自动推进下一子任务 / 完成"]
-    R -- "不通过 (changes_requested)" --> CB{"轮次 < 上限?"}
-    CB -- "是" --> D2["自动派回 Codex 返工\n(Resume / 自动降级新会话)"]
-    D2 --> C
-    CB -- "否 (熔断保护)" --> H["暂停并升级人工决策\n(+2轮 / 补充意见 / 强制通过)"]
-```
-
----
-
-## 一、使用前准备
-
-在安装本插件前，请先在终端确认本机已具备以下两个基础环境：
-
-| 依赖 | 最低要求 | 自检命令 |
+| 常见痛点 | 传统手工协作 | **Agy-Codex-Studio 闭环工作流** |
 | :--- | :--- | :--- |
-| **Node.js** | v20 及以上 | `node -v` |
-| **Codex CLI** | `@openai/codex` 已安装并可用 | `codex --version` |
-| **Git**（推荐） | 任意主流版本（用于每轮真实 Diff 采集） | `git --version` |
-
-> 若尚未安装 Codex CLI，可执行 `npm install -g @openai/codex` 并完成登录或中转站配置，确保终端直接运行 `codex` 可正常工作。
+| **来回搬运上下文** | 拆需求、贴报错、盯进度全靠人工复制粘贴 | **主脑自动拆解与派单**：按序管理子任务队列、验收标准与返工上下文 |
+| **执行过程像黑盒** | 不知道此刻谁在干活、跑了什么命令、子代理有没有卡住 | **6 站动效流 + 实时透视**：每个环节可点击联动，连 Codex 子代理内部动作也清晰可见 |
+| **口头“已修好”与死循环** | 靠自述放行容易漏测，反复改错无限消耗额度 | **硬证据独立验收 + 3 轮熔断**：只认真实 `git diff` 与校验退出码，达上限自动暂停交由人工拍板 |
 
 ---
 
-## 二、安装方式
+## 二、6 站动效工作流 × 实拍展示
 
-### 方式 A：下载预构建发布包（推荐，无需编译）
-1. 前往本仓库 **Releases** 页面下载最新版的 `agy-codex-*.zip`。
-2. 解压后得到 `agy-codex/` 文件夹，将其复制到 Antigravity 全局插件目录：
+Agy-Codex-Studio 将整个开发闭环拆解为 **6 个首尾相接的可视化工位**，并与上方的**串行任务条**、下方的**阶段详情区**三层联动——**平时自动跟随当前进度，随时点击任意工位回看对应阶段的完整证据。**
+
+### 1. 主工作台全景：6 站动物工坊 + L1/L2 子代理透视
+
+<img src="./docs/images/workbench-overview.png" alt="Agy-Codex-Studio 暗色主题主工作台全景与 L1/L2 子代理实时追踪" width="100%" />
+
+- **零配置环境感知**：顶栏安静展示自定义任务切换菜单，以及自动识别的 **服务商 · 当前模型 · 推理强度**（中转站与 OpenAI / ChatGPT 官方直连均自动适配）。
+- **双 Agent 并排状态卡**：左侧 **Antigravity（主脑 Brain）** 掌管规划、监控与审查，右侧 **Codex CLI（执行人 Executor）** 展示实时动作、轮次、耗时、沙箱模式与活跃子代理数。
+- **Codex 子代理 L1 + L2 实时透视**：单代理任务保持零打扰；一旦 Codex 启用多子代理协同，第 3 站海狸工坊自动亮出 **`+N 帮手`** 角标，展开即可查看每个子代理的派发任务、交卷结论，以及从 `<CODEX_HOME>/sessions/` 增量追踪的 **L2 内部命令与改文件流**。
+
+---
+
+### 2. 第 4 站「独立采证」：不信口头汇报，只看真实 Diff 与退出码
+
+<img src="./docs/images/stage-verify-diff.png" alt="第 4 站独立采证：校验命令结果、改动文件与 Unified Diff" width="100%" />
+
+Codex 每完成一轮编码，服务端都会自动在工作区独立采集真实变更，而不是轻信模型自述：
+- **独立校验命令**：自动运行 `typecheck` / `test` / `build` 等仓库真实命令，记录真实退出码、耗时与输出日志；
+- **真实 Git Diff 快照**：列出全部增删改文件与语法高亮的 Unified Diff，点击文件名可直接在 Antigravity 侧边栏打开代码（全局视图下自动回退至系统文件管理器精准定位）；
+- **项目上下文细条**：顶栏下方低调呈现对应项目路径与本轮耗时 / Token 消耗（含缓存命中率），**点击路径即可直开本地项目文件夹**。
+
+---
+
+### 3. 浅色主题 × 第 6 站「打回返工」与熔断保护
+
+<img src="./docs/images/workbench-light-rework.png" alt="浅色主题与第 6 站打回返工闭环、主脑审查单" width="100%" />
+
+- **结构化审查单 + 自动返工**：主脑核对完每条验收标准（`AC-1..N`）后，若发现缺陷会出具带文件、行号与修复要求的审查单，自动触发 `codex exec resume` 派回 Codex 返工（遇到不支持续接的中转站时，自动无感降级为携带完整审查上下文的新会话重跑）。
+- **审查必清冗余门禁**：主脑在每轮放行前会自动核查死代码、无用样式、临时文件与过时文档，保证代码库长期精干。
+- **3 轮熔断与人工随时接管**：同一子任务默认最多自动返工 3 轮，触发上限立即暂停并交由你决定 **「+2 轮继续」**、**「补充意见派回修改」** 或 **「人工强制通过」**；原生适配 Antigravity 深色与浅色主题。
+
+---
+
+## 三、核心特性一览
+
+| 维度 | 能力说明 |
+| :--- | :--- |
+| **零配置通用兼容** | 自动读取本机 Codex CLI 配置与登录态，自动区分中转站名称与官方直连（`ChatGPT 官方直连` / `OpenAI 官方直连`），无需在面板维护复杂通道表单 |
+| **口头指定模型与强度** | 默认完全跟随本机 Codex / ChatGPT 客户端设置；想临时切换时直接在对话中说明（如 *“用 `gpt-5.4` 高强度跑”*），主脑自动透传 |
+| **6 站联动交互** | 串行任务条 → 6 站动效工位 → 阶段证据详情三层联动，支持「跟随当前进度」与「全部原始流」一键切换 |
+| **L1 + L2 子代理透视** | 同时解析父进程 `collab_tool_call`（L1）并增量读取子代理 rollout 会话日志（L2），严格脱敏不暴露本机路径 |
+| **跨平台本地直开** | 一键在 Windows 资源管理器 / macOS Finder / Linux 文件管理器中打开项目目录或定位单个改动文件 |
+| **默认沙箱与安全护栏** | Codex 默认运行于 `workspace-write` 沙箱，支持随时一键中止进程树与 3 轮自动熔断 |
+
+---
+
+## 四、快速开始
+
+### 环境要求
+
+确认终端可正常执行以下三项即可：
+
+- **Node.js `20+`**（`node -v`）
+- **Codex CLI `@openai/codex`**（`codex --version`，已完成官方登录或中转站配置）
+- **Git**（推荐，用于自动采集每轮真实 Diff 快照）
+
+### 安装方式
+
+#### 方式 A：下载预构建发布包（推荐，30 秒装完）
+1. 前往 [**Releases 页面**](https://github.com/SheepJumping/Agy-Codex-Studio/releases/latest) 下载最新的 `agy-codex-v*.zip`；
+2. 解压得到 `agy-codex/` 文件夹，复制到 Antigravity 全局插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\agy-codex\`
    - **macOS / Linux**：`~/.gemini/config/plugins/agy-codex/`
-3. 刷新界面或重启一次 Antigravity，在右侧辅助栏 **`+` 菜单** 和左侧全局导航栏看到 **`Agy-Codex-Studio`** 即安装成功。
+3. 刷新或重启 Antigravity，在右侧辅助栏 **`+` 菜单** 或左侧全局导航栏看到 **`Agy-Codex-Studio`** 即安装成功。
 
-### 方式 B：从源码克隆构建安装
+#### 方式 B：从源码构建安装
 ```bash
 git clone https://github.com/SheepJumping/Agy-Codex-Studio.git
 cd Agy-Codex-Studio
 npm install
 npm run deploy:plugin
 ```
-> **Windows PowerShell 提示**：若系统策略禁止运行 `.ps1` 脚本，请使用 `npm.cmd`（例如 `npm.cmd install` 与 `npm.cmd run deploy:plugin`）或在 CMD 中执行。
+> **Windows PowerShell 提示**：若系统策略限制 `.ps1` 执行，可将 `npm` 替换为 `npm.cmd`（如 `npm.cmd install`、`npm.cmd run deploy:plugin`）。
+
+### 对话示例
+
+打开任意项目，直接用自然语言告诉 Antigravity 即可自动启动整套工作流：
+
+```text
+用 Agy-Codex-Studio 协同实现支付回调验签与单元测试，先拆解任务并打开可视化工作台。
+```
+
+```text
+把接下来的接口重构通过 Agy-Codex-Studio 交给 Codex 按步骤执行，每步跑完 npm test 并由你严格审查验收。
+```
+
+```text
+这次任务用 gpt-5.4 高强度跑，最大返工轮次设为 4。
+```
 
 ---
 
-## 三、零配置通用兼容 & 对话指定模型
+## 五、隐私与安全承诺
 
-Agy-Codex-Studio 采用**零配置通用兼容设计**，不需要在插件界面里维护任何额外开关或配置表单：
-
-1. **自动兼容中转站与官方直连**：
-   - 直接继承你本机 Codex CLI 当前生效的配置与登录态（无论你现在用的是第三方中转站，还是 OpenAI / ChatGPT 官方直连，装完即用）；
-   - 内置通用兼容层（文本提取交付报告 + 返工续接失败自动无感降级新会话），自动识别中转站名称或官方直连（`ChatGPT 官方直连` / `OpenAI 官方直连`），并在工作台顶栏安静显示 **服务商 · 当前模型 · 模型强度**。
-2. **模型与推理强度默认跟随客户端，按需口头指定**：
-   - 默认不覆盖模型和推理强度，完全跟随你本机 Codex / ChatGPT 客户端的默认设置；
-   - 想临时换模型或调整推理强度时，只需在对话里直接说一句（例如 *“这个任务用 `gpt-5.4` 高强度跑”* 或 *“下一步换 `xhigh` 强度”*），反重力主脑就会自动透传给 Codex。
+- **100% 本地运行**：无任何远端遥测、统计上报或第三方中转服务器；任务记录与 Diff 快照仅保存在 Antigravity 分配的本机 `${PLUGIN_DATA}` 目录。
+- **零明文密钥读取**：插件不要求、不存储也不读取你的 API Key 明文，仅复用本机 Codex CLI 登录态或配置好的环境隔离。
+- **开源发布前自动脱敏扫描**：每次打包发布均经过自动化隐私审计脚本校验，严格拦截本机路径与密钥片段。
 
 ---
 
-## 四、日常使用指南
+## 六、常见问题
 
-### 1. 打开工作台
-- 在对话中直接说：**“打开 Agy-Codex-Studio 工作台”**；
-- 或点击 Antigravity 右侧辅助栏 **`+`** → **`Agy-Codex-Studio`**；
-- 或点击左侧全局导航栏 **`Agy-Codex-Studio`** 浏览。
+<details>
+<summary><strong>1. 中转站调用报 400 或不支持部分参数怎么办？</strong></summary>
 
-### 2. 用自然语言发起协同任务
-在任意项目工作区直接告诉 Antigravity 你的目标即可，例如：
-- *“用 Agy-Codex-Studio 协同实现登录表单校验和单元测试，先拆解任务并打开工作台。”*
-- *“把接下来的接口重构通过 Agy-Codex-Studio 交给 Codex 按步骤执行，每步跑完 `npm test` 并由你严格审查。”*
-- *“这次任务用 `gpt-5.4` 跑，最大返工轮次设为 4。”*
+插件默认已启用通用兼容模式（关闭 `--output-schema`，且 `exec resume` 失败时自动无感降级为携带完整审查上下文的新会话重试）。如遇个别极简中转站不支持续接，可直接告诉反重力主脑使用 `fresh_retry` 模式或通过 `save_codex_profile` 将返工策略设为 `always_fresh`。
+</details>
 
-### 3. 工作台设计亮点（v1.0.0 动效工坊 × 全链路联动）
-- **顶部栏与项目上下文细条**：
-  - 高对比度自定义任务下拉菜单，展示完整标题、状态、步数与所属项目目录；
-  - 右上角柔和状态胶囊自动展示 **服务商 · 当前模型 · 模型强度** 与翠绿状态点；
-  - 顶栏下方低存在感的项目细条展示当前**项目路径（点击直达系统资源管理器/Finder）**与对应**耗时 / Token 消耗（含缓存率）**。
-- **双 Agent 实时状态卡**：`Antigravity（主脑 Brain）` 与 `Codex CLI（执行人 Executor）` 并排展示，双方状态、当前动作、轮次、耗时、沙箱与子代理数量一目了然。
-- **6 站「动物工坊」动态流程条 + 联动详情区**：
-  - 6 个紧凑动效工位直观演绎完整闭环：**`1. 规划拆解`（猫头鹰画蓝图）→ `2. 派单交接`（柴犬扛箱出发）→ `3. Codex 制作`（海狸挥锤/转齿轮/火花，支持 `+N 帮手` 子代理角标）→ `4. 独立采证`（质检员跑 Diff 与测试）→ `5. 主脑审查`（猫头鹰放大镜扫描）→ `6. 验收交付 / 打回返工 ↺ / 熔断转人工`**；
-  - 顶部横向任务条 + 6 个动效工位 + 下方详情区三层联动：默认自动跟随当前进度，点击任意工位立即切换查看该阶段的专属证据（规划蓝图、派单指令、制作日志、独立校验与 Diff、审查单、交付总览），并支持一键切换「全部原始流」。
-- **Codex 子代理 L1 + L2 实时透视**：若 Codex 开启多子代理协同，自动解析 `collab_tool_call`（L1）并增量追踪 `<CODEX_HOME>/sessions/` 下的子代理 rollout 日志（L2），单代理任务保持零打扰；拉起子代理时可展开查看每个子代理的角色、任务、交卷结论以及内部实时命令/改文件操作流。
-- **底部人工干预条**：运行中一键 **中止 Codex**，触达熔断上限提供 **+2 轮继续 / 人工强制通过**，随时输入补充要求派回 Codex 或发给反重力主脑。
+<details>
+<summary><strong>2. 提示找不到 <code>codex</code> 命令？</strong></summary>
 
----
+请确认已安装 `@openai/codex`（或在 Windows/macOS 已安装 Codex 桌面客户端，插件也会自动探测桌面版内置 `codex` 可执行文件）。如安装在自定义目录，可设置环境变量 `CODEX_BIN` 指向可执行文件路径。
+</details>
 
-## 五、隐私与安全说明
+<details>
+<summary><strong>3. 升级插件版本后界面或服务端没刷新？</strong></summary>
 
-- **100% 本地运行**：插件不包含任何远端遥测或第三方上报逻辑；所有任务状态、事件流和 Diff 快照仅保存在 Antigravity 为插件分配的本机 `${PLUGIN_DATA}` 目录中。
-- **零明文密钥存储**：插件不要求也不落盘你的 API Key，仅复用本机 Codex CLI 登录态、隔离 `CODEX_HOME` 或你在通道中指定的环境变量名。
-- **默认沙箱保护**：Codex 默认在 `workspace-write` 沙箱模式下运行，且每个子任务默认受 3 轮熔断上限保护。
+覆盖更新插件目录后，在 Antigravity 的 **更多选项 (`...`) → MCP Servers** 中重启 `agy-codex_orchestrator`（若正在看左侧全局页面，切换一次侧栏标签再切回即可加载最新前端）。
+</details>
 
----
+<details>
+<summary><strong>4. 目标项目不是 Git 仓库能用吗？</strong></summary>
 
-## 六、常见问题排查（FAQ）
-
-1. **中转站调用报 `400` 或参数不支持？**
-   - 插件默认已采用通用兼容模式（关闭 `--output-schema`，且 `exec resume` 失败时自动降级为带全量审查上下文的新会话重跑）。如遇个别极简中转站不支持续接，可直接告诉反重力主脑使用 `fresh_retry` 或通过 `save_codex_profile` 设置 `reworkStrategy: "always_fresh"`。
-2. **提示找不到 `codex` 命令？**
-   - 确认已全局安装 `@openai/codex` 且终端可运行 `codex --version`。如安装在非标准路径，可设置环境变量 `CODEX_BIN` 指向你的 `codex.js` 或可执行文件。
-3. **升级插件版本后新功能没生效？**
-   - 覆盖更新插件目录后，在 Antigravity 的 **更多选项 (`...`) → MCP Servers** 中重启 `agy-codex_orchestrator`（或重启 Antigravity）。
-4. **目标项目不是 Git 仓库能用吗？**
-   - 可以正常运行与审查，但“改动与 Diff”标签页无法自动生成 Git Diff 快照，主脑会结合校验命令和直接读文件完成审查。
+可以正常运行与验收。非 Git 目录下无法自动生成 Diff 快照，反重力主脑会结合独立校验命令输出与直接读取文件完成审查。
+</details>
 
 ---
 
 ## 二次开发与贡献
 
-如需本地开发、运行自动化测试或构建纯净发布包，请查阅 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+欢迎提 Issue 与 PR！本地开发命令、目录结构与 MCP 工具接口说明请查阅 [**CONTRIBUTING.md**](./CONTRIBUTING.md)。
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) © SheepJumping
