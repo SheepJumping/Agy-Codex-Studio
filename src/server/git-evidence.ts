@@ -9,8 +9,14 @@ const execFileAsync = promisify(execFile);
 
 export interface GitBaseline {
   isGitRepo: boolean;
+  workspaceRoot?: string;
   baseHead?: string;
   gitStatusBefore: string[];
+}
+
+async function resolveGitWorktreeRoot(workspacePath: string): Promise<string | undefined> {
+  const root = await runGit(workspacePath, ['rev-parse', '--show-toplevel']);
+  return root.ok && root.stdout.trim() ? path.resolve(root.stdout.trim()) : undefined;
 }
 
 async function runGit(workspacePath: string, args: string[], timeoutMs = 15000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
@@ -33,19 +39,20 @@ async function runGit(workspacePath: string, args: string[], timeoutMs = 15000):
 }
 
 export async function captureGitBaseline(workspacePath: string): Promise<GitBaseline> {
-  const inside = await runGit(workspacePath, ['rev-parse', '--is-inside-work-tree']);
-  if (!inside.ok || inside.stdout.trim() !== 'true') {
+  const workspaceRoot = await resolveGitWorktreeRoot(workspacePath);
+  if (!workspaceRoot) {
     return { isGitRepo: false, gitStatusBefore: [] };
   }
 
-  const head = await runGit(workspacePath, ['rev-parse', '--short', 'HEAD']);
-  const status = await runGit(workspacePath, ['status', '--porcelain', '-uall']);
+  const head = await runGit(workspaceRoot, ['rev-parse', '--short', 'HEAD']);
+  const status = await runGit(workspaceRoot, ['status', '--porcelain', '-uall']);
   const gitStatusBefore = status.ok
     ? status.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0)
     : [];
 
   return {
     isGitRepo: true,
+    workspaceRoot,
     baseHead: head.ok ? head.stdout.trim() : undefined,
     gitStatusBefore,
   };
@@ -124,7 +131,9 @@ export async function collectGitEvidence(
     };
   }
 
-  const statusRes = await runGit(workspacePath, ['status', '--porcelain', '-uall']);
+  const workspaceRoot = baseline.workspaceRoot ?? (await resolveGitWorktreeRoot(workspacePath)) ?? path.resolve(workspacePath);
+
+  const statusRes = await runGit(workspaceRoot, ['status', '--porcelain', '-uall']);
   const gitStatusAfter = statusRes.ok
     ? statusRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0)
     : [];
@@ -135,9 +144,9 @@ export async function collectGitEvidence(
   const statArgs = baseline.baseHead ? ['diff', '--stat', 'HEAD'] : ['diff', '--stat'];
 
   const [diffRes, numstatRes, statRes] = await Promise.all([
-    runGit(workspacePath, diffArgs, 20000),
-    runGit(workspacePath, numstatArgs, 15000),
-    runGit(workspacePath, statArgs, 15000),
+    runGit(workspaceRoot, diffArgs, 20000),
+    runGit(workspaceRoot, numstatArgs, 15000),
+    runGit(workspaceRoot, statArgs, 15000),
   ]);
 
   const numstatMap = new Map<string, { additions: number; deletions: number }>();
@@ -172,7 +181,7 @@ export async function collectGitEvidence(
 
     const status = mapPorcelainStatus(code);
     if (status === 'untracked') {
-      const untracked = formatUntrackedFileDiff(workspacePath, relPath);
+      const untracked = formatUntrackedFileDiff(workspaceRoot, relPath);
       filesChanged.push({
         path: relPath,
         status: 'untracked',

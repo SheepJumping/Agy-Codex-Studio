@@ -7,6 +7,7 @@ import { CODEX_REPORT_SCHEMA } from './prompts.js';
 import { extractSubagentCollabUpdate, SubagentRolloutTracker, type SubagentCollabUpdate } from './subagent-tracker.js';
 import { resolveCodexHomeDir } from './codex-discovery.js';
 import { makeId, type OrchestratorStore } from './store.js';
+import { acquireWorkspaceLock, type WorkspaceLockHandle } from './workspace-lock.js';
 import type {
   CodexConnectionProfile,
   CodexStructuredReport,
@@ -502,9 +503,23 @@ export interface DispatchOptions {
   humanNote?: string;
 }
 
+interface ActiveRunState {
+  key: string;
+  missionId: string;
+  taskId: string;
+  roundNumber: number;
+  ownerId: string;
+  workspaceLock: WorkspaceLockHandle;
+  settled: boolean;
+  completionPromise: Promise<RoundRecord>;
+  resolveCompletion: (round: RoundRecord) => void;
+  cancelRequested: boolean;
+}
+
 export class CodexRunner {
   private readonly store: OrchestratorStore;
   private readonly activeProcesses = new Map<string, ChildProcess>();
+  private readonly activeRuns = new Map<string, ActiveRunState>();
   private readonly subagentTrackers = new Map<string, SubagentRolloutTracker>();
   private readonly overrideBin?: string;
 
@@ -517,8 +532,22 @@ export class CodexRunner {
     return `${missionId}::${taskId}`;
   }
 
+  private roundKey(missionId: string, taskId: string, roundNumber: number): string {
+    return `${missionId}::${taskId}::${roundNumber}`;
+  }
+
+  private activeRunForTask(missionId: string, taskId: string): ActiveRunState | undefined {
+    return Array.from(this.activeRuns.values()).find(
+      (run) => run.missionId === missionId && run.taskId === taskId && !run.settled,
+    );
+  }
+
   isRunning(missionId: string, taskId: string): boolean {
-    return this.activeProcesses.has(this.runKey(missionId, taskId));
+    return this.isTaskActive(missionId, taskId);
+  }
+
+  isTaskActive(missionId: string, taskId: string): boolean {
+    return Boolean(this.activeRunForTask(missionId, taskId));
   }
 
   private buildChildEnv(profile: CodexConnectionProfile): NodeJS.ProcessEnv {
@@ -628,7 +657,7 @@ export class CodexRunner {
   async dispatch(opts: DispatchOptions): Promise<RoundRecord> {
     const { mission, task } = this.store.getTask(opts.missionId, opts.taskId);
     const key = this.runKey(mission.id, task.id);
-    if (this.activeProcesses.has(key)) {
+    if (this.activeRunForTask(mission.id, task.id)) {
       throw new Error(`Codex is already running for task ${task.id}. Wait or cancel it first.`);
     }
 
@@ -638,14 +667,57 @@ export class CodexRunner {
 
     const effectiveModel = opts.model ?? mission.config.model ?? opts.profile.model;
     const effectiveEffort = opts.reasoningEffort ?? mission.config.reasoningEffort;
-    const baseline = await captureGitBaseline(mission.workspacePath);
+    const workspaceLock = acquireWorkspaceLock({
+      dataDir: this.store.dataDir,
+      workspacePath: mission.workspacePath,
+      kind: 'codex',
+      missionId: mission.id,
+      taskId: task.id,
+      roundNumber,
+    });
+    let resolveCompletion!: (round: RoundRecord) => void;
+    const completionPromise = new Promise<RoundRecord>((resolve) => {
+      resolveCompletion = resolve;
+    });
+    const activeRun: ActiveRunState = {
+      key: this.roundKey(mission.id, task.id, roundNumber),
+      missionId: mission.id,
+      taskId: task.id,
+      roundNumber,
+      ownerId: workspaceLock.ownerId,
+      workspaceLock,
+      settled: false,
+      completionPromise,
+      resolveCompletion,
+      cancelRequested: false,
+    };
+    this.activeRuns.set(activeRun.key, activeRun);
+    const releaseReservation = () => {
+      if (activeRun.settled) return;
+      activeRun.settled = true;
+      this.activeRuns.delete(activeRun.key);
+      activeRun.workspaceLock.release();
+    };
+
+    let baseline: GitBaseline;
+    try {
+      baseline = await captureGitBaseline(mission.workspacePath);
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
     const eventsFile = this.store.getRoundEventsPath(mission.id, task.index, roundNumber);
     const diffPatchFile = this.store.getRoundDiffPath(mission.id, task.index, roundNumber);
     const artifactsDir = this.store.getCodexArtifactsDir(mission.id);
     const schemaPath = path.join(artifactsDir, 'codex-report.schema.json');
     const lastMessagePath = path.join(artifactsDir, `t${task.index + 1}-r${roundNumber}-last-message.txt`);
 
-    fs.writeFileSync(schemaPath, JSON.stringify(CODEX_REPORT_SCHEMA, null, 2), 'utf8');
+    try {
+      fs.writeFileSync(schemaPath, JSON.stringify(CODEX_REPORT_SCHEMA, null, 2), 'utf8');
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
 
     const round: RoundRecord = {
       roundNumber,
@@ -689,9 +761,15 @@ export class CodexRunner {
       message: `Dispatched Round ${roundNumber}/${mission.config.maxRoundsPerTask} (${effectiveMode}, ${opts.profile.name}) to Codex for "${task.title}"`,
       updatedAt: nowIso(),
     };
-    this.store.saveMission(mission);
+    try {
+      this.store.saveMission(mission);
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
 
-    this.store.appendEvent(eventsFile, {
+    try {
+      this.store.appendEvent(eventsFile, {
       id: makeId('evt'),
       ts: nowIso(),
       actor: 'brain',
@@ -707,9 +785,14 @@ export class CodexRunner {
         sandboxMode: opts.sandboxMode,
         model: effectiveModel,
       },
-    });
+      });
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
 
-    this.spawnAttempt({
+    try {
+      this.spawnAttempt({
       key,
       mission,
       task,
@@ -729,7 +812,12 @@ export class CodexRunner {
       useOutputSchema: opts.profile.useOutputSchema,
       attemptedResumeFallback: false,
       attemptedSchemaFallback: false,
-    });
+      activeRun,
+      });
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
 
     return round;
   }
@@ -754,6 +842,7 @@ export class CodexRunner {
     useOutputSchema: boolean;
     attemptedResumeFallback: boolean;
     attemptedSchemaFallback: boolean;
+    activeRun: ActiveRunState;
   }): void {
     const {
       key,
@@ -772,6 +861,7 @@ export class CodexRunner {
       mode,
       prompt,
       useOutputSchema,
+      activeRun,
     } = ctx;
 
     const bin = resolveCodexBinary(this.overrideBin);
@@ -797,6 +887,7 @@ export class CodexRunner {
     });
 
     this.activeProcesses.set(key, child);
+    if (child.pid) activeRun.workspaceLock.updateCodexPid(child.pid);
     round.mode = mode;
     round.codexRun.pid = child.pid;
     round.codexRun.status = 'running';
@@ -922,7 +1013,11 @@ export class CodexRunner {
       }
     });
 
+    let attemptSettled = false;
     const finalizeAttempt = async (exitCode: number | null, spawnErr?: Error) => {
+      if (attemptSettled) return;
+      attemptSettled = true;
+
       tracker.stop();
       this.subagentTrackers.delete(key);
       if (saveThrottleTimer) {
@@ -936,8 +1031,8 @@ export class CodexRunner {
 
       this.activeProcesses.delete(key);
 
-      const wasCancelled = round.codexRun.status === 'cancelled';
-      const failed = Boolean(spawnErr || (exitCode !== null && exitCode !== 0));
+      const wasCancelled = activeRun.cancelRequested || round.codexRun.status === 'cancelled';
+      const failed = Boolean(spawnErr || exitCode === null || exitCode !== 0);
       const combinedError = [spawnErr?.message, round.codexRun.error, stderrAccum].filter(Boolean).join('\n');
 
       // Automatic Relay Compatibility Fallback #1: `--output-schema` rejected by provider
@@ -952,15 +1047,11 @@ export class CodexRunner {
           detail: truncateText(combinedError, 600),
           status: 'warn',
         });
-        this.spawnAttempt({
-          ...ctx,
-          useOutputSchema: false,
-          attemptedSchemaFallback: true,
-        });
+        this.spawnAttempt({ ...ctx, useOutputSchema: false, attemptedSchemaFallback: true });
         return;
       }
 
-      // Automatic Relay Compatibility Fallback #2: `codex exec resume` failed -> fall back to `fresh_retry` with full review context
+      // Automatic Relay Compatibility Fallback #2: `codex exec resume` failed -> fresh retry.
       if (
         !wasCancelled &&
         failed &&
@@ -977,7 +1068,7 @@ export class CodexRunner {
           ts: nowIso(),
           actor: 'system',
           kind: 'status',
-          title: `Auto-fallback: codex exec resume failed (exit ${exitCode ?? 'err'}) → retrying as fresh session with full review context`,
+          title: `Auto-fallback: codex exec resume failed (exit ${exitCode ?? 'err'}) -> retrying as fresh session with full review context`,
           detail: truncateText(combinedError, 600),
           status: 'warn',
         });
@@ -1000,23 +1091,52 @@ export class CodexRunner {
       }
       round.codexRun.structuredReport = tryParseStructuredReport(round.codexRun.lastMessage);
       round.codexRun.exitCode = exitCode;
-      round.codexRun.finishedAt = nowIso();
+      round.codexRun.status = 'collecting_evidence';
+      round.codexRun.currentActivity = 'Collecting Git evidence';
+      task.status = 'verifying';
+      this.store.saveMission(mission);
 
+      let evidenceError: Error | undefined;
+      try {
+        const evidence = await collectGitEvidence(
+          mission.workspacePath,
+          baseline,
+          diffPatchFile,
+          (file, content) => this.store.writeDiffPatch(file, content),
+        );
+        round.evidence = evidence;
+        this.store.appendEvent(eventsFile, {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'verifier',
+          kind: 'verification',
+          title: `Collected Git evidence: ${evidence.filesChanged.length} file(s) changed`,
+          detail: evidence.diffStat,
+          status: 'ok',
+        });
+      } catch (err) {
+        evidenceError = err instanceof Error ? err : new Error(String(err));
+      }
+
+      const finalFailed = failed || Boolean(evidenceError);
+      round.codexRun.finishedAt = nowIso();
       if (wasCancelled) {
-        task.status = 'cancelled';
+        round.codexRun.status = 'cancelled';
         round.codexRun.currentActivity = 'Cancelled';
+        task.status = 'cancelled';
         mission.brainState = {
           phase: 'waiting_user',
           message: `Codex Round ${round.roundNumber} was cancelled.`,
           updatedAt: nowIso(),
         };
-      } else if (failed) {
+      } else if (finalFailed) {
         round.codexRun.status = 'failed';
         round.codexRun.error =
+          evidenceError?.message ||
           spawnErr?.message ||
           round.codexRun.error ||
           stderrAccum.trim().slice(-1000) ||
-          `Codex exited with code ${exitCode}`;
+          (exitCode === null ? 'Codex exited without an exit code.' : `Codex exited with code ${exitCode}`);
         const resetAt = parseRateLimitReset(round.codexRun.error);
         if (resetAt) {
           round.codexRun.limitedUntil = resetAt;
@@ -1033,44 +1153,30 @@ export class CodexRunner {
           updatedAt: nowIso(),
         };
       } else {
-        // Succeeded cleanly: ensure no stale transient reconnect error lingers
         round.codexRun.error = undefined;
         round.codexRun.limitedUntil = undefined;
         round.codexRun.status = 'completed';
-        round.codexRun.currentActivity = 'Completed — collecting Git evidence';
-        task.status = 'verifying';
-        this.store.saveMission(mission);
-
-        const evidence = await collectGitEvidence(
-          mission.workspacePath,
-          baseline,
-          diffPatchFile,
-          (file, content) => this.store.writeDiffPatch(file, content),
-        );
-        round.evidence = evidence;
-        round.codexRun.currentActivity = `Completed (${evidence.filesChanged.length} file(s) changed)`;
+        const filesChanged = round.evidence.filesChanged.length;
+        round.codexRun.currentActivity = `Completed (${filesChanged} file(s) changed)`;
         task.status = 'in_review';
         mission.status = 'reviewing';
         mission.brainState = {
           phase: 'reviewing',
-          message: `Codex finished Round ${round.roundNumber} (${evidence.filesChanged.length} files changed). Ready for Antigravity review.`,
+          message: `Codex finished Round ${round.roundNumber} (${filesChanged} files changed). Ready for Antigravity review.`,
           updatedAt: nowIso(),
         };
-
-        this.store.appendEvent(eventsFile, {
-          id: makeId('evt'),
-          ts: nowIso(),
-          actor: 'verifier',
-          kind: 'verification',
-          title: `Collected Git evidence: ${evidence.filesChanged.length} file(s) changed`,
-          detail: evidence.diffStat,
-          status: 'ok',
-        });
       }
 
       task.updatedAt = nowIso();
-      this.store.saveMission(mission);
-      this.store.emit('codex:finished', { missionId: mission.id, taskId: task.id, roundNumber: round.roundNumber });
+      try {
+        this.store.saveMission(mission);
+      } finally {
+        activeRun.settled = true;
+        this.activeRuns.delete(activeRun.key);
+        activeRun.workspaceLock.release();
+        activeRun.resolveCompletion(round);
+        this.store.emit('codex:finished', { missionId: mission.id, taskId: task.id, roundNumber: round.roundNumber });
+      }
     };
 
     child.on('error', (err) => {
@@ -1085,12 +1191,15 @@ export class CodexRunner {
   cancel(missionId: string, taskId: string, reason = 'Cancelled by request'): boolean {
     const key = this.runKey(missionId, taskId);
     const child = this.activeProcesses.get(key);
+    const activeRun = this.activeRunForTask(missionId, taskId);
     const { mission, task } = this.store.getTask(missionId, taskId);
     const latestRound = task.rounds[task.rounds.length - 1];
 
-    if (!child) {
+    if (!child && !activeRun) {
       return false;
     }
+
+    if (activeRun) activeRun.cancelRequested = true;
 
     this.subagentTrackers.get(key)?.stop();
 
@@ -1110,6 +1219,7 @@ export class CodexRunner {
     }
     this.store.saveMission(mission);
 
+    if (!child) return true;
     if (child.pid) {
       killProcessTree(child.pid);
     } else {
@@ -1122,51 +1232,44 @@ export class CodexRunner {
     missionId: string,
     taskId: string,
     timeoutSeconds = 90,
-  ): Promise<{ finished: boolean; timedOut: boolean; round: RoundRecord | undefined }> {
+    roundNumber?: number,
+  ): Promise<{ finished: boolean; timedOut: boolean; notDispatched?: boolean; round: RoundRecord | undefined }> {
     const { task } = this.store.getTask(missionId, taskId);
-    const currentRound = task.rounds[task.rounds.length - 1];
-    if (!currentRound || !this.isRunning(missionId, taskId)) {
-      return { finished: true, timedOut: false, round: currentRound };
+    const targetRound = roundNumber === undefined
+      ? task.rounds[task.rounds.length - 1]
+      : task.rounds.find((round) => round.roundNumber === roundNumber);
+    if (!targetRound) {
+      return { finished: false, timedOut: false, notDispatched: true, round: undefined };
+    }
+
+    const activeRun = this.activeRuns.get(this.roundKey(missionId, taskId, targetRound.roundNumber));
+    if (!activeRun) {
+      return { finished: true, timedOut: false, round: targetRound };
+    }
+
+    if (timeoutSeconds <= 0) {
+      return { finished: false, timedOut: false, round: targetRound };
     }
 
     return new Promise((resolve) => {
-      const onFinished = (payload: { missionId: string; taskId: string }) => {
-        if (payload.missionId !== missionId || payload.taskId !== taskId) return;
-        cleanup();
-        const latest = this.store.getTask(missionId, taskId).task;
-        resolve({
-          finished: true,
-          timedOut: false,
-          round: latest.rounds[latest.rounds.length - 1],
-        });
-      };
-
       const timer = setTimeout(() => {
         cleanup();
-        const latest = this.store.getTask(missionId, taskId).task;
+        const latestTask = this.store.getTask(missionId, taskId).task;
         resolve({
           finished: false,
           timedOut: true,
-          round: latest.rounds[latest.rounds.length - 1],
+          round: latestTask.rounds.find((round) => round.roundNumber === targetRound.roundNumber),
         });
       }, Math.max(1, timeoutSeconds) * 1000);
 
       const cleanup = () => {
         clearTimeout(timer);
-        this.store.off('codex:finished', onFinished);
       };
 
-      this.store.on('codex:finished', onFinished);
-
-      if (!this.isRunning(missionId, taskId)) {
+      void activeRun.completionPromise.then((round) => {
         cleanup();
-        const latest = this.store.getTask(missionId, taskId).task;
-        resolve({
-          finished: true,
-          timedOut: false,
-          round: latest.rounds[latest.rounds.length - 1],
-        });
-      }
+        resolve({ finished: true, timedOut: false, round });
+      });
     });
   }
 }

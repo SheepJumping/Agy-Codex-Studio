@@ -3,6 +3,7 @@ export type {
   BrainPhase,
   CodexConnectionProfile,
   CodexDiscoveredEnvironment,
+  CodexRunStatus,
   CodexProviderType,
   CodexSubagentActivity,
   CodexSubagentState,

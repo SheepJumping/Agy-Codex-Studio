@@ -20,6 +20,7 @@
 │   │   ├── subagent-tracker.ts        # Codex 子代理 L1 编排解析 + L2 rollout 增量追踪
 │   │   ├── profiles.ts                # Relay / Official 连接通道持久化管理
 │   │   ├── git-evidence.ts            # 真实 Git status/diff 快照与独立校验命令运行器
+│   │   ├── workspace-lock.ts          # Git 工作树根互斥、跨实例锁与僵尸锁清理
 │   │   ├── prompts.ts                 # 派单与返工 Prompt 组装、Output Schema
 │   │   ├── store.ts                   # 原子 JSON 状态持久化与 JSONL 事件流
 │   │   └── types.ts                   # 共享领域类型
@@ -83,6 +84,16 @@ npm run pack:release
 | `open_dashboard` | `readOnlyHint: true` | 打开或刷新侧边栏与全局视图工作台（支持 `{}` 空参，Auto 模式免确认） |
 | `studio_inspect` | `readOnlyHint: true` | 统一只读查询入口：`wait`（等待轮次）、`review_package`（紧凑审查包）、`list_missions`、`list_profiles`（Auto 模式免确认） |
 | `studio_action` | `readOnlyHint: false` | 统一执行与编排入口（**首次仅需授权 1 次即可全自动运行**）：`start_mission`（建任务并可直接派发首步）、`dispatch`、`verify`（跑校验并同次返回紧凑审查包与 Diff）、`review`（审查并自动返工或连发下一步）、`cancel`、`brain_status`、`configure`（模型/强度/通道配置） |
+
+### v1.1.0 轮次与等待契约
+
+1. `start_mission` 带 `instructions` 时默认 `waitSeconds: 0`。取返回的 `missionId` 和 `dispatched` 中的任务、轮次，并行调用 `open_dashboard({ missionId })` 与 `studio_inspect({ action: "wait", missionId, taskId, roundNumber })`。以较新的 `wait` 为准。空参看板不提示等待，无效 ID 返回错误。
+2. 未派单返回 `notDispatched: true`，采证结束前 `finished` 保持为 `false`。按轮号查询，避免 R2 覆盖 R1 的结果。`dispatch` 和 `review` 自动派单默认每次使用 45 秒总预算，包含派发耗时。
+3. 遵循 `nextAction`。遇到 `wait` 继续等同一轮，`verify` 运行校验，`inspect_failure` 检查失败原因，`ask_user` 请求决策，`stop` 停止，`done` 汇总交付。MCP 无自动唤醒，本会话派发的轮次在运行或采证时严禁结束回合。
+4. 只读 `review_package` 缺少 `structuredReport.summary` 时用 `lastMessage` 展示正文。提交评审携带 `expectedRoundNumber`。若返回 `reviewCommitted: true` 和 `dispatchError`，排除冲突后仅重试派单。
+5. 同一任务原子占用，派单和校验按 Git 工作树根互斥。共享数据目录的实例遇活锁返回 `workspace_busy`，自动清理僵尸锁。启动时保留有活锁的运行任务，无活锁的遗留轮次恢复为 `interrupted`。只允许 `research`、`browser` 子代理只读并行，禁止并发写文件或修改测试缓存。
+
+测试使用构建后的服务端与临时目录中的 mock 工作区。修改服务端后先执行 `npm run build` 再执行 `npm test`，Windows 下还会检查路径大小写互斥。发布时确认隐私审计通过且生成 `release/agy-codex-v1.1.0.zip`。
 
 ### 面板专用工具 (`visibility: ["app"]`)
 `app_get_snapshot`、`app_get_round_detail`、`app_cancel_codex`、`app_human_action`、`app_open_workspace`。

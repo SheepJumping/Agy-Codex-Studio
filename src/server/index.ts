@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -10,7 +11,8 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import { OrchestratorEngine } from './engine.js';
+import { dispatchFailure, OrchestratorEngine } from './engine.js';
+import { WorkspaceBusyError } from './workspace-lock.js';
 export { OrchestratorEngine } from './engine.js';
 export { OrchestratorStore } from './store.js';
 export { ProfileManager, BUILTIN_PROFILES } from './profiles.js';
@@ -18,6 +20,7 @@ export { parseCodexConfigToml, inspectCodexEnvironment, readCodexModelsCache } f
 export { parseCodexJsonLine, parseRateLimitReset, resolveCodexBinary } from './codex-runner.js';
 export { parseCodexRolloutLine, SubagentRolloutTracker, extractSubagentCollabUpdate } from './subagent-tracker.js';
 export { captureGitBaseline, collectGitEvidence, runVerificationCommand } from './git-evidence.js';
+export { acquireWorkspaceLock, isMissionTaskLockedByLiveProcess, WorkspaceBusyError } from './workspace-lock.js';
 import type {
   BrainPhase,
   CodexProviderType,
@@ -112,6 +115,78 @@ function textAndJson(summaryText: string, data: unknown) {
   };
 }
 
+type NextAction = 'wait' | 'verify' | 'inspect_failure' | 'ask_user' | 'stop' | 'done';
+type WaitResult = Awaited<ReturnType<OrchestratorEngine['waitForCodex']>>;
+type RunTarget = Pick<WaitResult, 'missionId' | 'taskId' | 'roundNumber'>;
+
+function nextAfterWait(res: WaitResult): NextAction {
+  if (res.notDispatched) return 'ask_user';
+  if (!res.finished) return 'wait';
+  switch (res.codexRun?.status) {
+    case 'completed': return 'verify';
+    case 'cancelled': return 'stop';
+    case 'failed':
+    case 'interrupted': return 'inspect_failure';
+    default: return 'ask_user';
+  }
+}
+
+function buildExecutionSummary(res: WaitResult) {
+  return {
+    missionId: res.missionId,
+    taskId: res.taskId,
+    roundNumber: res.roundNumber,
+    finished: res.finished,
+    timedOut: res.timedOut,
+    notDispatched: res.notDispatched,
+    status: res.codexRun?.status ?? 'not_dispatched',
+    taskStatus: res.taskStatus,
+    currentActivity: res.codexRun?.currentActivity,
+    filesChangedCount: res.evidenceSummary?.filesChangedCount ?? 0,
+    error: res.codexRun?.error,
+    remainingRounds: res.remainingRounds,
+    evidenceReady: res.evidenceReady,
+    nextAction: nextAfterWait(res),
+  };
+}
+
+function waitDeadline(waitSeconds: unknown = 45) {
+  if (typeof waitSeconds !== 'number' || !Number.isInteger(waitSeconds) || waitSeconds < 0) {
+    throw new Error('waitSeconds must be a non-negative integer.');
+  }
+  return waitSeconds === 0 ? undefined : Date.now() + waitSeconds * 1000;
+}
+
+async function waitForDispatch(engine: OrchestratorEngine, target: RunTarget, deadline?: number) {
+  if (deadline === undefined) return null;
+  const { missionId, taskId, roundNumber } = target;
+  const remainingSec = Math.max(0, (deadline - Date.now()) / 1000);
+  const pending = engine.waitForCodex(missionId, taskId, remainingSec, roundNumber);
+  // The runner rounds positive subsecond timeouts up to one second.
+  const waited = remainingSec > 0 && remainingSec < 1
+    ? await Promise.race([pending, delay(remainingSec * 1000, undefined, { ref: false })])
+    : await pending;
+  const res = waited ?? await engine.waitForCodex(missionId, taskId, 0, roundNumber);
+  return buildExecutionSummary({
+    ...res,
+    missionId,
+    taskId,
+    roundNumber,
+    timedOut: res.timedOut || (!res.finished && (!waited || remainingSec === 0)),
+  });
+}
+
+function runningReminder(target: RunTarget, verb = 'call') {
+  return `[CODEX RUNNING — DO NOT END TURN: ${verb} studio_inspect({ action: "wait", missionId: "${target.missionId}", taskId: "${target.taskId}", roundNumber: ${target.roundNumber} }) now.]`;
+}
+
+function executionText(target: RunTarget, execution: ReturnType<typeof buildExecutionSummary> | null) {
+  const nextAction = execution?.nextAction ?? 'wait';
+  const status = execution?.status ?? 'dispatched';
+  const line = `Execution: task ${target.taskId}, Round ${target.roundNumber} — ${status}. Next: ${nextAction}.`;
+  return nextAction === 'wait' ? `${line}\n${runningReminder(target)}` : line;
+}
+
 function formatCompactReviewPackage(pkg: ReturnType<OrchestratorEngine['getReviewPackage']>): string {
   const lines: string[] = [
     `# Review Package: #${pkg.task.index + 1} ${pkg.task.title} (Round ${pkg.round.roundNumber}/${pkg.mission.maxRoundsPerTask}, ${pkg.round.mode})`,
@@ -157,8 +232,13 @@ function formatCompactReviewPackage(pkg: ReturnType<OrchestratorEngine['getRevie
     lines.push('- (none)');
   }
 
-  if (pkg.round.codexRun.structuredReport?.summary) {
-    lines.push(`\n## Codex Summary\n${pkg.round.codexRun.structuredReport.summary}`);
+  const { structuredReport, lastMessage } = pkg.round.codexRun;
+  if (structuredReport?.summary?.trim()) {
+    lines.push(`\n## Codex Summary\n${structuredReport.summary}`);
+  } else if (lastMessage?.trim()) {
+    const response = lastMessage.trim();
+    lines.push(`\n## Codex Response\n${response.slice(0, 12000)}`);
+    if (response.length > 12000) lines.push('[Codex Response truncated at 12000 characters.]');
   }
 
   if (pkg.round.diffPatch.trim()) {
@@ -172,7 +252,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
   const server = new Server(
     {
       name: 'agy-codex-orchestrator',
-      version: '1.0.1',
+      version: '1.1.0',
     },
     {
       capabilities: {
@@ -284,7 +364,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
               type: 'number',
               description: 'For wait: seconds before returning a progress update (default 90).',
             },
-            roundNumber: { type: 'number', description: 'For review_package: specific round (defaults to latest).' },
+            roundNumber: { type: 'number', description: 'For wait or review_package: specific round (defaults to latest).' },
             includeDiff: { type: 'boolean', description: 'For review_package: include git diff (default true).' },
             maxDiffChars: { type: 'number', description: 'For review_package: max diff chars (default 16000).' },
             workspacePath: { type: 'string', description: 'For list_missions: optional workspace filter.' },
@@ -331,6 +411,12 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
               description: 'For start_mission: ordered sequential subtasks.',
             },
             // dispatch / start_mission fast-path
+            waitSeconds: {
+              type: 'number',
+              minimum: 0,
+              multipleOf: 1,
+              description: 'Total RPC wait budget in seconds. Defaults to 0 for start_mission and 45 for dispatch and review. Set 0 to skip waiting.',
+            },
             instructions: {
               type: 'string',
               description: 'For dispatch (or start_mission to immediately dispatch Task 1 in the same call): concise instructions for Codex.',
@@ -359,6 +445,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             includeDiff: { type: 'boolean', description: 'For verify: include diff in returned review package (default true).' },
             maxDiffChars: { type: 'number', description: 'For verify: max diff chars (default 16000).' },
             // review
+            expectedRoundNumber: { type: 'number', description: 'For review: reject if the latest round differs.' },
             verdict: {
               type: 'string',
               enum: ['approved', 'changes_requested', 'escalate_to_human'],
@@ -519,12 +606,13 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
     try {
       switch (name) {
         case 'open_dashboard': {
-          const snapshot = engine.getDashboardSnapshot(
-            typeof args.missionId === 'string' ? args.missionId : undefined,
-          );
-          const summary = snapshot.activeMission
+          const missionId = typeof args.missionId === 'string' ? args.missionId.trim() : undefined;
+          const snapshot = missionId ? engine.getDashboardSnapshot(missionId, true) : engine.getDashboardSnapshot();
+          let summary = snapshot.activeMission
             ? `Opened Agy-Codex-Studio for "${snapshot.activeMission.title}" (${snapshot.activeMission.status}, Brain: ${snapshot.activeMission.brainState.phase}).`
             : 'Opened Agy-Codex-Studio (no missions yet).';
+          const active = missionId && engine.getMissionActiveRun(missionId);
+          if (active) summary += `\n${runningReminder(active, 'Call')}`;
           return textAndJson(summary, snapshot);
         }
 
@@ -536,13 +624,16 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
                 String(args.missionId),
                 String(args.taskId),
                 typeof args.timeoutSeconds === 'number' ? args.timeoutSeconds : 90,
+                typeof args.roundNumber === 'number' ? args.roundNumber : undefined,
               );
+              const payload = { ...res, nextAction: nextAfterWait(res) };
+              if (res.notDispatched) return textAndJson('该任务尚未派发轮次。', payload);
               const subCount = res.codexRun?.subagents?.length ?? 0;
               const subNote = subCount > 0 ? ` Subagents: ${subCount}.` : '';
               const msg = res.finished
                 ? `Round ${res.roundNumber} finished (${res.codexRun?.status}, task: ${res.taskStatus}). Changed files: ${res.evidenceSummary?.filesChangedCount ?? 0}.${subNote}`
-                : `Round ${res.roundNumber} running (${res.codexRun?.currentActivity ?? 'working'}).${subNote} Call studio_inspect(action="wait") again.`;
-              return textAndJson(msg, res);
+                : `Round ${res.roundNumber} running (${res.codexRun?.currentActivity ?? 'working'}).${subNote}\n[CODEX RUNNING — DO NOT END TURN: call studio_inspect(action="wait") again.]`;
+              return textAndJson(msg, payload);
             }
 
             case 'review_package': {
@@ -589,6 +680,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           const action = String(args.action ?? '');
           switch (action) {
             case 'start_mission': {
+              const deadline = waitDeadline(args.waitSeconds === undefined ? 0 : args.waitSeconds);
               const mission = engine.createMission({
                 title: String(args.title ?? ''),
                 goal: String(args.goal ?? ''),
@@ -643,15 +735,18 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
               }
 
               const taskList = mission.tasks.map((t) => `${t.id} (#${t.index + 1} ${t.title})`).join(', ');
-              const msg = dispatched
-                ? `Created mission ${mission.id} (${mission.tasks.length} task(s): ${taskList}) and dispatched Round ${dispatched.roundNumber} for ${dispatched.taskId} (PID ${dispatched.pid ?? 'pending'}). Call studio_inspect(action="wait") next.`
-                : `Created mission ${mission.id} (${mission.tasks.length} task(s): ${taskList}).`;
+              const target = dispatched && { missionId: mission.id, ...dispatched };
+              const execution = target && await waitForDispatch(engine, target, deadline);
+              let msg = `Created mission ${mission.id} (${mission.tasks.length} task(s): ${taskList}).`;
+              if (target) msg += `\n${executionText(target, execution)}`;
 
               return textAndJson(msg, {
                 missionId: mission.id,
                 profileId: mission.config.profileId,
                 activeTaskId: mission.activeTaskId,
                 dispatched,
+                execution,
+                nextAction: execution?.nextAction ?? (target ? 'wait' : 'ask_user'),
                 tasks: mission.tasks.map((t) => ({
                   id: t.id,
                   index: t.index,
@@ -662,6 +757,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             }
 
             case 'dispatch': {
+              const deadline = waitDeadline(args.waitSeconds);
               const res = await engine.dispatchCodex({
                 missionId: String(args.missionId),
                 taskId: String(args.taskId),
@@ -672,19 +768,22 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
                 reasoningEffort: typeof args.reasoningEffort === 'string' ? args.reasoningEffort : undefined,
                 sandboxMode: args.sandboxMode as SandboxMode | undefined,
               });
-              return textAndJson(
-                `Dispatched Round ${res.round.roundNumber} (${res.round.mode}) for "${res.task.title}" (PID ${res.round.codexRun.pid ?? 'pending'}). Call studio_inspect(action="wait") next.`,
-                {
-                  missionId: res.mission.id,
-                  taskId: res.task.id,
-                  roundNumber: res.round.roundNumber,
-                  mode: res.round.mode,
-                  profileId: res.round.codexRun.profileId,
-                  providerType: res.round.codexRun.providerType,
-                  pid: res.round.codexRun.pid,
-                  status: res.round.codexRun.status,
-                },
-              );
+              const dispatched = {
+                missionId: res.mission.id,
+                taskId: res.task.id,
+                roundNumber: res.round.roundNumber,
+                mode: res.round.mode,
+                profileId: res.round.codexRun.profileId,
+                providerType: res.round.codexRun.providerType,
+                pid: res.round.codexRun.pid,
+                status: res.round.codexRun.status,
+              };
+              const execution = await waitForDispatch(engine, dispatched, deadline);
+              return textAndJson(executionText(dispatched, execution), {
+                ...dispatched,
+                execution,
+                nextAction: execution?.nextAction ?? 'wait',
+              });
             }
 
             case 'verify': {
@@ -709,9 +808,16 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
             }
 
             case 'review': {
+              const deadline = waitDeadline(args.waitSeconds);
+              const missionId = String(args.missionId);
+              const taskId = String(args.taskId);
+              if (args.expectedRoundNumber !== undefined && typeof args.expectedRoundNumber !== 'number') {
+                throw new Error('expectedRoundNumber must be a number.');
+              }
               const res = await engine.submitReview({
-                missionId: String(args.missionId),
-                taskId: String(args.taskId),
+                missionId,
+                taskId,
+                expectedRoundNumber: args.expectedRoundNumber,
                 verdict: args.verdict as ReviewVerdict,
                 summary: String(args.summary ?? ''),
                 criteriaResults: Array.isArray(args.criteriaResults)
@@ -738,6 +844,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
                 humanNote: typeof args.humanNote === 'string' ? args.humanNote : undefined,
               });
 
+              let failure: ReturnType<typeof dispatchFailure> | undefined;
               let nextDispatched: {
                 taskId: string;
                 roundNumber: number;
@@ -751,25 +858,39 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
                 typeof args.nextTaskInstructions === 'string' &&
                 args.nextTaskInstructions.trim()
               ) {
-                const d = await engine.dispatchCodex({
-                  missionId: String(args.missionId),
-                  taskId: res.nextTask.id,
-                  instructions: args.nextTaskInstructions.trim(),
-                  mode: 'auto',
-                });
-                nextDispatched = {
-                  taskId: d.task.id,
-                  roundNumber: d.round.roundNumber,
-                  mode: d.round.mode,
-                  pid: d.round.codexRun.pid,
-                };
+                try {
+                  const d = await engine.dispatchCodex({
+                    missionId,
+                    taskId: res.nextTask.id,
+                    instructions: args.nextTaskInstructions.trim(),
+                    mode: 'auto',
+                  });
+                  nextDispatched = {
+                    taskId: d.task.id,
+                    roundNumber: d.round.roundNumber,
+                    mode: d.round.mode,
+                    pid: d.round.codexRun.pid,
+                  };
+                } catch (err) {
+                  failure = dispatchFailure(err);
+                }
               }
 
-              const payload = { ...res, nextDispatched };
-              const msg = nextDispatched
-                ? `Review -> approved. Auto-dispatched Round ${nextDispatched.roundNumber} for next task ${nextDispatched.taskId} (PID ${nextDispatched.pid ?? 'pending'}). Call studio_inspect(action="wait") next.`
-                : `Review -> ${res.outcome} (mission: ${res.missionStatus}).${res.autoDispatchedRound ? ` Auto-dispatched rework Round ${res.autoDispatchedRound.roundNumber} (${res.autoDispatchedRound.mode}). Call studio_inspect(action="wait") next.` : ''}${res.nextTask ? ` Next task: ${res.nextTask.id} ("${res.nextTask.title}").` : ''}`;
-              return textAndJson(msg, payload);
+              const target = nextDispatched
+                ? { missionId, ...nextDispatched }
+                : res.autoDispatchedRound && { missionId, taskId, roundNumber: res.autoDispatchedRound.roundNumber };
+              const execution = target && await waitForDispatch(engine, target, deadline);
+              const dispatchError = failure?.dispatchError ?? ('dispatchError' in res ? res.dispatchError : undefined);
+              const nextAction: NextAction = execution?.nextAction ??
+                (target ? 'wait' : res.missionStatus === 'completed' && dispatchError === undefined ? 'done' : 'ask_user');
+              let msg = `Review committed for ${taskId}: ${args.verdict} (outcome: ${res.outcome}, mission: ${res.missionStatus}).`;
+              if (res.nextTask) msg += ` Next task: ${res.nextTask.id} ("${res.nextTask.title}").`;
+              if (target) msg += `\n\n${executionText(target, execution)}`;
+              if (dispatchError !== undefined) msg += `\n\nDispatch failed: ${dispatchError}. Do not resubmit the review.`;
+              return {
+                isError: false,
+                ...textAndJson(msg, { ...res, ...failure, nextDispatched, execution, nextAction }),
+              };
             }
 
             case 'cancel': {
@@ -909,7 +1030,11 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           };
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      let message = err instanceof Error ? err.message : String(err);
+      if (err instanceof WorkspaceBusyError) {
+        const { missionId, taskId, roundNumber, kind } = err.holder;
+        message = `${err.code}: missionId=${missionId}, taskId=${taskId}, roundNumber=${roundNumber}, kind=${kind}. ${message}`;
+      }
       return {
         isError: true,
         content: [{ type: 'text' as const, text: `Error in ${name}: ${message}` }],

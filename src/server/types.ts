@@ -96,6 +96,7 @@ export type RoundMode = 'initial' | 'resume' | 'fresh_retry';
 export type CodexRunStatus =
   | 'starting'
   | 'running'
+  | 'collecting_evidence'
   | 'completed'
   | 'failed'
   | 'cancelled'

@@ -2,6 +2,7 @@ import path from 'node:path';
 import { inspectCodexEnvironment } from './codex-discovery.js';
 import { CodexRunner } from './codex-runner.js';
 import { runVerificationCommand } from './git-evidence.js';
+import { acquireWorkspaceLock, WorkspaceBusyError } from './workspace-lock.js';
 import { ProfileManager } from './profiles.js';
 import { buildInitialTaskPrompt, buildReworkPrompt } from './prompts.js';
 import { makeId, OrchestratorStore } from './store.js';
@@ -47,6 +48,7 @@ export interface CreateMissionInput {
 export interface SubmitReviewInput {
   missionId: string;
   taskId: string;
+  expectedRoundNumber?: number;
   verdict: ReviewVerdict;
   summary: string;
   criteriaResults?: CriterionReviewResult[];
@@ -62,6 +64,15 @@ export interface SubmitReviewInput {
   autoDispatchRework?: boolean;
   reworkMode?: 'resume' | 'fresh_retry';
   humanNote?: string;
+}
+
+export function dispatchFailure(err: unknown) {
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    dispatchError: err instanceof WorkspaceBusyError ? `${err.code}: ${message}` : message,
+    dispatchErrorCode: err instanceof WorkspaceBusyError ? err.code : undefined,
+    workspaceBusyHolder: err instanceof WorkspaceBusyError ? err.holder : undefined,
+  };
 }
 
 export class OrchestratorEngine {
@@ -198,14 +209,13 @@ export class OrchestratorEngine {
   async dispatchCodex(params: {
     missionId: string;
     taskId: string;
-    instructions: string;
     mode?: 'auto' | RoundMode;
     profileId?: string;
     model?: string;
     reasoningEffort?: string;
     sandboxMode?: SandboxMode;
     humanNote?: string;
-  }): Promise<{ mission: MissionRecord; task: TaskRecord; round: RoundRecord }> {
+  } & ({ instructions: string } | { rework: ReviewRecord })): Promise<{ mission: MissionRecord; task: TaskRecord; round: RoundRecord }> {
     const { mission, task } = this.store.getTask(params.missionId, params.taskId);
 
     if (task.rounds.length >= mission.config.maxRoundsPerTask && task.status !== 'approved') {
@@ -227,21 +237,23 @@ export class OrchestratorEngine {
       mode = params.mode;
     }
 
-    const prompt =
-      mode === 'initial' || mode === 'fresh_retry'
+    const buildPrompt = (fresh: boolean) => {
+      if ('rework' in params) {
+        const priorFiles = task.rounds[task.rounds.length - 1].evidence.filesChanged.map((f) => f.path);
+        return buildReworkPrompt(
+          mission, task, params.rework, task.rounds.length + 1, params.humanNote, profile.useOutputSchema, fresh, priorFiles,
+        );
+      }
+      return fresh
         ? buildInitialTaskPrompt(mission, task, params.instructions, profile.useOutputSchema)
         : params.instructions;
-
-    const fallbackFreshPrompt =
-      mode === 'resume'
-        ? buildInitialTaskPrompt(mission, task, params.instructions, profile.useOutputSchema)
-        : undefined;
+    };
 
     const round = await this.runner.dispatch({
       missionId: mission.id,
       taskId: task.id,
-      prompt,
-      fallbackFreshPrompt,
+      prompt: buildPrompt(mode !== 'resume'),
+      fallbackFreshPrompt: mode === 'resume' ? buildPrompt(true) : undefined,
       mode,
       profile,
       sandboxMode: params.sandboxMode ?? mission.config.sandboxMode,
@@ -254,8 +266,8 @@ export class OrchestratorEngine {
     return { mission: updated.mission, task: updated.task, round };
   }
 
-  async waitForCodex(missionId: string, taskId: string, timeoutSeconds = 90) {
-    const result = await this.runner.waitForCompletion(missionId, taskId, timeoutSeconds);
+  async waitForCodex(missionId: string, taskId: string, timeoutSeconds = 90, roundNumber?: number) {
+    const result = await this.runner.waitForCompletion(missionId, taskId, timeoutSeconds, roundNumber);
     const { mission, task } = this.store.getTask(missionId, taskId);
     const round = result.round;
     const recentEvents = round
@@ -263,8 +275,13 @@ export class OrchestratorEngine {
       : [];
 
     return {
+      missionId,
+      taskId,
       finished: result.finished,
       timedOut: result.timedOut,
+      notDispatched: result.notDispatched,
+      remainingRounds: Math.max(0, mission.config.maxRoundsPerTask - task.rounds.length),
+      evidenceReady: Boolean(round && result.finished && round.codexRun.status === 'completed'),
       missionStatus: mission.status,
       taskStatus: task.status,
       codexSessionId: task.codexSessionId,
@@ -289,6 +306,9 @@ export class OrchestratorEngine {
 
   async runVerification(missionId: string, taskId: string, commands?: string[]) {
     const { mission, task } = this.store.getTask(missionId, taskId);
+    if (this.runner.isTaskActive(missionId, taskId)) {
+      throw new Error(`Codex is still running for task ${taskId}. Wait for completion before verification.`);
+    }
     const round = task.rounds[task.rounds.length - 1];
     if (!round) {
       throw new Error(`No Codex round exists yet for task ${taskId}.`);
@@ -303,45 +323,58 @@ export class OrchestratorEngine {
       };
     }
 
-    this.store.updateBrainState(
-      mission.id,
-      'reviewing',
-      `Running ${cmds.length} independent verification command(s) for "${task.title}" (Round ${round.roundNumber})`,
-      true,
-    );
+    const workspaceLock = acquireWorkspaceLock({
+      dataDir: this.store.dataDir,
+      workspacePath: mission.workspacePath,
+      kind: 'verify',
+      missionId: mission.id,
+      taskId: task.id,
+      roundNumber: round.roundNumber,
+    });
 
-    const results = [];
-    for (const cmd of cmds) {
-      this.store.appendEvent(round.eventsFile, {
-        id: makeId('evt'),
-        ts: nowIso(),
-        actor: 'verifier',
-        kind: 'verification',
-        title: `Verify: ${cmd}`,
-        status: 'running',
-      });
+    try {
+      this.store.updateBrainState(
+        mission.id,
+        'reviewing',
+        `Running ${cmds.length} independent verification command(s) for "${task.title}" (Round ${round.roundNumber})`,
+        true,
+      );
 
-      const res = await runVerificationCommand(mission.workspacePath, cmd);
-      round.evidence.verificationRuns.push(res);
-      results.push(res);
+      const results = [];
+      for (const cmd of cmds) {
+        this.store.appendEvent(round.eventsFile, {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'verifier',
+          kind: 'verification',
+          title: `Verify: ${cmd}`,
+          status: 'running',
+        });
 
-      this.store.appendEvent(round.eventsFile, {
-        id: makeId('evt'),
-        ts: nowIso(),
-        actor: 'verifier',
-        kind: 'verification',
-        title: `${res.passed ? 'PASS' : 'FAIL'} (exit ${res.exitCode ?? '?'}, ${(res.durationMs / 1000).toFixed(1)}s): ${cmd}`,
-        detail: [res.stdoutTail, res.stderrTail].filter(Boolean).join('\n--- stderr ---\n').slice(0, 2000),
-        status: res.passed ? 'ok' : 'error',
-      });
-      this.store.saveMission(mission);
+        const res = await runVerificationCommand(mission.workspacePath, cmd);
+        round.evidence.verificationRuns.push(res);
+        results.push(res);
+
+        this.store.appendEvent(round.eventsFile, {
+          id: makeId('evt'),
+          ts: nowIso(),
+          actor: 'verifier',
+          kind: 'verification',
+          title: `${res.passed ? 'PASS' : 'FAIL'} (exit ${res.exitCode ?? '?'}, ${(res.durationMs / 1000).toFixed(1)}s): ${cmd}`,
+          detail: [res.stdoutTail, res.stderrTail].filter(Boolean).join('\n--- stderr ---\n').slice(0, 2000),
+          status: res.passed ? 'ok' : 'error',
+        });
+        this.store.saveMission(mission);
+      }
+
+      return {
+        ran: true,
+        allPassed: results.every((r) => r.passed),
+        results,
+      };
+    } finally {
+      workspaceLock.release();
     }
-
-    return {
-      ran: true,
-      allPassed: results.every((r) => r.passed),
-      results,
-    };
   }
 
   getReviewPackage(params: {
@@ -410,6 +443,9 @@ export class OrchestratorEngine {
   async submitReview(input: SubmitReviewInput) {
     const { mission, task } = this.store.getTask(input.missionId, input.taskId);
     const round = task.rounds[task.rounds.length - 1];
+    if (input.expectedRoundNumber !== undefined && input.expectedRoundNumber !== round?.roundNumber) {
+      throw new Error(`Stale review: expected round ${input.expectedRoundNumber}, latest is ${round?.roundNumber ?? 'none'}`);
+    }
     if (!round) {
       throw new Error(`Cannot review task ${task.id}: no Codex round exists.`);
     }
@@ -489,6 +525,7 @@ export class OrchestratorEngine {
 
       return {
         outcome: 'approved',
+        reviewCommitted: true,
         missionStatus: mission.status,
         nextTask: nextTask ? { id: nextTask.id, index: nextTask.index, title: nextTask.title } : null,
         circuitBreakerTriggered: false,
@@ -509,6 +546,7 @@ export class OrchestratorEngine {
 
       return {
         outcome: 'escalated_to_human',
+        reviewCommitted: true,
         missionStatus: mission.status,
         circuitBreakerTriggered: true,
         autoDispatchedRound: null,
@@ -539,6 +577,7 @@ export class OrchestratorEngine {
 
       return {
         outcome: 'circuit_breaker_triggered',
+        reviewCommitted: true,
         missionStatus: mission.status,
         circuitBreakerTriggered: true,
         roundsUsed: task.rounds.length,
@@ -561,68 +600,43 @@ export class OrchestratorEngine {
       this.store.saveMission(mission);
       return {
         outcome: 'changes_requested_pending_dispatch',
+        reviewCommitted: true,
         missionStatus: mission.status,
         circuitBreakerTriggered: false,
         autoDispatchedRound: null,
       };
     }
 
-    const profile = this.profiles.resolveProfile(mission.config.profileId);
-    const nextRoundNum = task.rounds.length + 1;
-    const priorFiles = round.evidence.filesChanged.map((f) => f.path);
-
-    const mode: RoundMode =
-      input.reworkMode === 'fresh_retry' || profile.reworkStrategy === 'always_fresh'
-        ? 'fresh_retry'
-        : task.codexSessionId
-          ? 'resume'
-          : 'initial';
-
-    const reworkPrompt = buildReworkPrompt(
-      mission,
-      task,
-      review,
-      nextRoundNum,
-      input.humanNote,
-      profile.useOutputSchema,
-      mode !== 'resume',
-      priorFiles,
-    );
-
-    const fallbackFreshPrompt = buildReworkPrompt(
-      mission,
-      task,
-      review,
-      nextRoundNum,
-      input.humanNote,
-      profile.useOutputSchema,
-      true,
-      priorFiles,
-    );
-
-    const newRound = await this.runner.dispatch({
-      missionId: mission.id,
-      taskId: task.id,
-      prompt: reworkPrompt,
-      fallbackFreshPrompt,
-      mode,
-      profile,
-      sandboxMode: mission.config.sandboxMode,
-      model: mission.config.model,
-      humanNote: input.humanNote,
-    });
-
-    return {
-      outcome: 'rework_dispatched',
-      missionStatus: 'running',
-      circuitBreakerTriggered: false,
-      autoDispatchedRound: {
-        roundNumber: newRound.roundNumber,
-        mode: newRound.mode,
-        profileId: profile.id,
-        codexSessionId: task.codexSessionId,
-      },
-    };
+    try {
+      const { round: newRound } = await this.dispatchCodex({
+        missionId: mission.id,
+        taskId: task.id,
+        rework: review,
+        mode: input.reworkMode === 'fresh_retry' ? 'fresh_retry' : 'auto',
+        humanNote: input.humanNote,
+      });
+      return {
+        outcome: 'rework_dispatched',
+        reviewCommitted: true,
+        missionStatus: 'running',
+        circuitBreakerTriggered: false,
+        autoDispatchedRound: {
+          roundNumber: newRound.roundNumber,
+          mode: newRound.mode,
+          profileId: newRound.codexRun.profileId,
+          codexSessionId: task.codexSessionId,
+        },
+      };
+    } catch (err) {
+      return {
+        outcome: 'changes_requested',
+        reviewCommitted: true,
+        missionStatus: mission.status,
+        circuitBreakerTriggered: false,
+        autoDispatchedRound: null,
+        ...dispatchFailure(err),
+      };
+    }
   }
 
   cancelCodex(missionId: string, taskId: string, reason?: string): { cancelled: boolean } {
@@ -639,6 +653,11 @@ export class OrchestratorEngine {
   }) {
     const { mission, task } = this.store.getTask(params.missionId, params.taskId);
     const latestRound = task.rounds[task.rounds.length - 1];
+
+    const taskIsActive = this.runner.isTaskActive(mission.id, task.id);
+    if (taskIsActive && (params.action === 'add_note_rework' || params.action === 'force_approve')) {
+      throw new Error('Codex is still running or collecting evidence. Wait for completion before this manual action.');
+    }
 
     if (params.action === 'extend_rounds') {
       const add = Math.max(1, Math.min(5, params.extraRounds ?? 2));
@@ -668,9 +687,6 @@ export class OrchestratorEngine {
     }
 
     if (params.action === 'force_approve') {
-      if (this.runner.isRunning(mission.id, task.id)) {
-        this.runner.cancel(mission.id, task.id, 'Force approved by user');
-      }
       task.status = 'approved';
       for (const c of task.acceptanceCriteria) {
         if (c.status === 'pending' || c.status === 'failed') {
@@ -710,7 +726,7 @@ export class OrchestratorEngine {
       return { ok: true, missionStatus: mission.status };
     }
 
-    if (this.runner.isRunning(mission.id, task.id)) {
+    if (this.runner.isTaskActive(mission.id, task.id)) {
       throw new Error('Codex is currently running. Stop it first before requesting manual rework.');
     }
     if (task.rounds.length >= mission.config.maxRoundsPerTask) {
@@ -766,11 +782,33 @@ export class OrchestratorEngine {
     return { ok: true, roundNumber: newRound.roundNumber };
   }
 
-  getDashboardSnapshot(missionId?: string): DashboardSnapshot {
+  getMissionActiveRun(missionId: string) {
+    const mission = this.store.getMission(missionId);
+    if (!mission) return undefined;
+    for (const task of mission.tasks) {
+      const round = task.rounds.at(-1);
+      const active = this.runner.isTaskActive(missionId, task.id);
+      if (round) {
+        const { status, finishedAt } = round.codexRun;
+        if (status === 'starting' || status === 'running' || status === 'collecting_evidence' || (active && !finishedAt)) {
+          return { missionId, taskId: task.id, roundNumber: round.roundNumber, status };
+        }
+      }
+      // The runner reserves the task before collecting the Git baseline and creating the round.
+      if (active) {
+        return { missionId, taskId: task.id, roundNumber: task.rounds.length + 1, status: 'starting' };
+      }
+    }
+    return undefined;
+  }
+
+  getDashboardSnapshot(missionId?: string, strictMissionLookup = false): DashboardSnapshot {
+    const requested = missionId ? this.store.getMission(missionId) : undefined;
+    if (missionId && strictMissionLookup && !requested) {
+      throw new Error(`Mission not found: ${missionId}`);
+    }
     const profilesConfig = this.profiles.list();
-    const activeMission =
-      (missionId ? this.store.getMission(missionId) : undefined) ??
-      this.store.getLatestMission();
+    const activeMission = requested ?? this.store.getLatestMission();
     const activeProfile = this.profiles.resolveProfile(activeMission?.config.profileId);
     const codexEnv = inspectCodexEnvironment(activeProfile.codexHome);
     return this.store.buildDashboardSnapshot(missionId, {

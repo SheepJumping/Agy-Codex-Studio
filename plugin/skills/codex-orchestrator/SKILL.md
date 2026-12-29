@@ -8,90 +8,70 @@ description: >-
   review loop, or inspect the AGY × Codex dashboard.
 ---
 
-# Agy-Codex-Studio — Brain SOP (Fast 3-Tool Workflow)
+# Agy-Codex-Studio v1.1.0 — Brain workflow
 
-You are the **Brain (反重力主脑)**. Local **Codex CLI** is the **Executor (执行人)**.
-All state, live execution logs, Git diff snapshots, verification runs, subagent
-tracking, and review rounds are managed by the `agy-codex_orchestrator` MCP
-server through just **3 model-visible tools** (minimizing permission prompts and
-saving Brain tokens):
+Antigravity plans and independently reviews each task. Local Codex CLI executes it.
+Use the `agy-codex_orchestrator` tools `open_dashboard` and `studio_inspect` for
+reads and `studio_action` for execution, verification and review.
 
-- **`open_dashboard`** *(read-only)* — Opens/refreshes the visual workbench.
-- **`studio_inspect`** *(read-only)* — `wait` | `review_package` | `list_missions` | `list_profiles`.
-- **`studio_action`** *(single write tool)* — `start_mission` | `dispatch` | `verify` | `review` | `cancel` | `brain_status` | `configure`.
+**MCP has no automatic wake-up. Never end the user turn while any round dispatched
+by this session is running or collecting evidence.** A progress update, a timeout
+or a dashboard refresh still requires another wait when the round is active.
 
-## Core Principles
+## Start and track the first round
 
-1. **Always keep the dashboard visible, with minimal round-trips.** Use compound
-   fast-path actions (`start_mission` with `instructions`, `verify` returning the
-   compact review package, and `review` with `nextTaskInstructions`) so each
-   subtask takes only **3 turns** instead of 7. Only call `brain_status` for
-   custom mid-phase notes — core actions update `brainState` automatically.
-2. **Never blindly trust Codex's self-report.** Always inspect real `git diff`,
-   independent verification exit codes, and files before approving.
-3. **Strict sequential execution.** Break non-trivial requests into 1–6 small,
-   ordered subtasks with testable `acceptanceCriteria`.
-4. **Structured rejection with auto-resume rework.** On failure, pass exact
-   files, defects, and `requiredFix` items in `studio_action(action="review",
-   verdict="changes_requested")` so Codex resumes and fixes cleanly.
-5. **Respect the circuit breaker.** Default `maxRoundsPerTask = 3`. When
-   `circuitBreakerTriggered: true`, STOP looping immediately and escalate to the
-   user.
-6. **Keep the codebase lean on every review.** Audit every diff and touched
-   folder for redundant files, leftover temp/debug artifacts, stale docs, dead
-   code/CSS, and unused exports before approving.
+1. Check repository instructions, Git status and verification commands. Plan
+   ordered tasks with testable acceptance criteria. Keep local model and reasoning
+   defaults unless the user requests overrides. The default sandbox is `workspace-write`.
+2. Call `studio_action` with `action: "start_mission"`, `title`, `goal`,
+   `workspacePath`, `tasks`, `verificationCommands` and first-task `instructions`.
+   The default `waitSeconds: 0` returns immediately after dispatch. Take
+   `missionId` from the result and `taskId` and `roundNumber` from `dispatched`.
+3. On the next tool turn, run these calls **in parallel** within the same user turn.
+   - `open_dashboard({ missionId })`
+   - `studio_inspect({ action: "wait", missionId, taskId, roundNumber })`
 
-## Zero-Config Compatibility & Conversational Model Overrides
-- **Universal Compatibility**: Inherits local `~/.codex/config.toml` & auth
-  seamlessly for both Relay and Official accounts.
-- **Model & Reasoning Effort**: Omit `model` and `reasoningEffort` by default so
-  Codex follows the user's local client. Only pass them in `start_mission`,
-  `dispatch`, or `studio_action(action="configure")` when the user explicitly
-  specifies them in chat (e.g., *"用 gpt-5.4 高强度跑"*).
+Use the newer `wait` result if the dashboard still shows an earlier running
+snapshot. Opening `open_dashboard({})` only displays the overview.
 
-## Fast 3-Turn Step-by-Step Workflow
+## Follow nextAction
 
-### Step 1: Plan, Start Mission & Dispatch Task 1 (1 Turn)
-1. Briefly inspect the target repo (stack, test/typecheck commands, git status;
-   honor existing `AGENTS.md` / conventions, never drop unsolicited private notes).
-2. Call `studio_action` with `action: "start_mission"` AND pass `instructions`
-   for Task 1 in the SAME call (creates the mission and launches Codex Round 1
-   immediately!):
-   - `title`, `goal`, `workspacePath`, `tasks`, `verificationCommands`
-   - `instructions`: crisp scope, key files, constraints, non-goals for Task 1
-   - `maxRoundsPerTask` (default `3`), `sandboxMode` (default `"workspace-write"`)
-3. Immediately call `open_dashboard({ missionId })` (or call it in parallel if
-   updating an existing view) so the Side Pane opens right away.
+| Value | Required action |
+| --- | --- |
+| `wait` | Repeat the exact round's `studio_inspect` wait, including after a timeout. Keep the user informed during long runs. |
+| `verify` | Run `studio_action({ action: "verify", missionId, taskId })` and inspect the returned review package. |
+| `inspect_failure` | Inspect the round's error, events and evidence before retrying or escalating. |
+| `ask_user` | Check the blocker and request the missing decision. An undispatched round has `notDispatched: true` and cannot be approved. |
+| `stop` | Respect cancellation. Do not restart automatically. |
+| `done` | Summarize the verified changes and remaining risks once all session rounds have settled. |
 
-### Step 2: Wait for Codex Completion (Read-Only)
-1. Call `studio_inspect({ action: "wait", missionId, taskId, timeoutSeconds: 90 })`.
-2. If `timedOut: true` and `finished: false`, give the user a 1-sentence
-   progress update and call `studio_inspect({ action: "wait", ... })` again.
+## Verify, review and continue
 
-### Step 3: Independent Verification + Compact Review Package (1 Turn)
-Once `wait` returns `finished: true`:
-1. Call `studio_action({ action: "verify", missionId, taskId })`.
-   - Runs configured `verificationCommands` AND immediately returns the compact
-     Markdown review package (acceptance criteria, verification pass/fail,
-     changed files, diff, prior issues) in ONE call!
-   - If no verification commands apply, you can call read-only
-     `studio_inspect({ action: "review_package", missionId, taskId })` instead.
-2. If the diff was truncated or context is unclear, use `read_file` directly.
-3. Verify every `acceptanceCriteria` item, edge cases, AND run the **Mandatory
-   Hygiene & Redundancy Audit** (no dead code/CSS, temp files, or stale docs).
+- Check the real Git diff, files, command exit codes and every acceptance criterion.
+  For read-only review, use `studio_inspect({ action: "review_package", missionId, taskId, roundNumber })`.
+  If the structured summary is absent, `Codex Response` shows the last message.
+  Treat any report as a claim to verify.
+- Submit `studio_action` with `action: "review"`, `missionId`, `taskId`,
+  `expectedRoundNumber`, `verdict`, `summary` and `criteriaResults`. Recheck the
+  latest round after a stale review error.
+- Use `approved` only after all checks pass. Include `nextTaskInstructions` to
+  dispatch the next task. For `changes_requested`, give specific `issues` with
+  file, line, severity, description and `requiredFix`. Include cleanup of dead
+  code, temporary files and stale docs as rework. Leave edits to the executor.
+- Subsequent `dispatch` and auto-dispatch via `review` share a **45-second total
+  budget per call** by default, including dispatch time. With `waitSeconds: 0`,
+  `execution` is null. Follow `nextAction` using the new target from `execution`,
+  the dispatch result, `nextDispatched` or `autoDispatchedRound`. Rework keeps the
+  same task ID. Never reuse the previous round number.
+- If `reviewCommitted: true` and `dispatchError` are present, preserve the verdict.
+  Resolve the conflict and retry only the pending dispatch. Stop automatic rework
+  on `circuitBreakerTriggered` (default maximum of three rounds per task).
+  Use `escalate_to_human` for blockers requiring user intervention.
 
-### Step 4: Submit Review Verdict & Chain Next Task (1 Turn)
-Call `studio_action({ action: "review", missionId, taskId, verdict, summary, criteriaResults, issues, autoDispatchRework: true, nextTaskInstructions })`:
+## Concurrent work
 
-- **Pass (`verdict: "approved"`)**: Only when ALL acceptance criteria pass,
-  verification passes, and the hygiene audit is clean.
-  - If another subtask is queued, pass `nextTaskInstructions` in the SAME call
-    so `nextTask` dispatches immediately → jump straight to **Step 2 (`wait`)**!
-  - If `nextTask` is `null`, the mission is complete — summarize the result.
-- **Reject & Auto-Rework (`verdict: "changes_requested"`)**: Populate `issues[]`
-  with exact `severity`, `file`, `line`, `title`, `description`, `requiredFix`.
-  - If `outcome === "rework_dispatched"`, Codex is already running Round N+1 →
-    jump straight to **Step 2 (`wait`)**!
-  - If `outcome === "circuit_breaker_triggered"`, stop and ask the user.
-- **Escalate (`verdict: "escalate_to_human"`)**: Use immediately on unrecoverable
-  auth/environment/requirement blockers.
+Only read-only `research` or `browser` subagents may assist during execution and
+evidence collection. Never write files or modify test caches concurrently in
+the same workspace. Dispatch and verification share a Git worktree root lock.
+Other windows or agents using that worktree can receive `workspace_busy`.
+Respect the holder and let the server clear stale locks.

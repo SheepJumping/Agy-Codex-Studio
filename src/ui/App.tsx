@@ -70,7 +70,7 @@ export function App() {
   }, [callTool, selectedId]);
 
   useEffect(() => {
-    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.0.1' }, {});
+    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.1.0' }, {});
     appRef.current = app;
 
     app.ontoolinput = ({ arguments: args }) => {
@@ -114,7 +114,7 @@ export function App() {
   const mission = snapshot?.activeMission ?? null;
   const missionId = mission?.id;
   const activeTask = mission?.tasks.find((t) => t.id === mission.activeTaskId) ?? mission?.tasks.at(-1);
-  const running = activeTask?.status === 'codex_running';
+  const running = activeTask?.status === 'codex_running' || ['starting', 'running', 'collecting_evidence'].includes(activeTask?.rounds.at(-1)?.codexRun.status ?? '');
   const isLive = running || activeTask?.status === 'verifying';
   const currentSelection = selection?.missionId === missionId ? selection : undefined;
   const selectedTask = mission?.tasks.find((t) => t.id === currentSelection?.taskId) ?? activeTask;

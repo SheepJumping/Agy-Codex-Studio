@@ -47,6 +47,9 @@ function describeScene(mission?: MissionRecord, task?: TaskRecord): Scene {
       progress: `当前 · 返工 R${reworkRound}`, caption: '审查未通过 → 正把任务箱送回「3. Codex 制作」返修',
     };
   }
+  if (run?.status === 'collecting_evidence') {
+    return { step: 4, progress: '当前 · 整理改动', caption: '正在整理 Git 改动与交付证据' };
+  }
   if (task?.status === 'verifying') {
     return { step: 4, progress: '当前 · 采证中', caption: '正在核对 Git Diff 与测试结果' };
   }

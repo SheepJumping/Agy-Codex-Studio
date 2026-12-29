@@ -15,7 +15,8 @@ interface Props {
 
 export function HumanControls({ task, maxRounds, busy, canMessageBrain, onStopCodex, onAction }: Props) {
   const [note, setNote] = useState('');
-  const isRunning = task.status === 'codex_running';
+  const latestRun = task.rounds.at(-1)?.codexRun;
+  const isRunning = task.status === 'codex_running' || latestRun?.status === 'starting' || latestRun?.status === 'running' || latestRun?.status === 'collecting_evidence';
   const isBlocked = task.status === 'blocked_max_rounds';
   const canEdit = !isRunning && task.status !== 'verifying';
 

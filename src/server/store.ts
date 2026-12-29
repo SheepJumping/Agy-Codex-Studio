@@ -12,6 +12,7 @@ import type {
   TaskRecord,
   TimelineEvent,
 } from './types.js';
+import { isMissionTaskLockedByLiveProcess } from './workspace-lock.js';
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -96,11 +97,19 @@ export class OrchestratorStore extends EventEmitter {
         let mutated = false;
         // Recover stale running states from previous server lifetime
         for (const task of mission.tasks) {
-          if (task.status === 'codex_running') {
+          const lastRound = task.rounds[task.rounds.length - 1];
+          const hasActiveRound = lastRound &&
+            (lastRound.codexRun.status === 'starting' ||
+              lastRound.codexRun.status === 'running' ||
+              lastRound.codexRun.status === 'collecting_evidence');
+          if ((task.status === 'codex_running' || hasActiveRound) &&
+              isMissionTaskLockedByLiveProcess(this.dataDir, mission.id, task.id)) {
+            continue;
+          }
+          if (task.status === 'codex_running' || hasActiveRound) {
             task.status = 'failed';
             task.updatedAt = nowIso();
-            const lastRound = task.rounds[task.rounds.length - 1];
-            if (lastRound && (lastRound.codexRun.status === 'running' || lastRound.codexRun.status === 'starting')) {
+            if (lastRound && (lastRound.codexRun.status === 'running' || lastRound.codexRun.status === 'starting' || lastRound.codexRun.status === 'collecting_evidence')) {
               lastRound.codexRun.status = 'interrupted';
               lastRound.codexRun.finishedAt = nowIso();
               lastRound.codexRun.currentActivity = 'Interrupted by MCP server restart';

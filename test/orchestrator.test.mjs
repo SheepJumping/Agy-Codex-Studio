@@ -7,6 +7,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   OrchestratorEngine,
+  OrchestratorStore,
+  WorkspaceBusyError,
+  acquireWorkspaceLock,
   inspectCodexEnvironment,
   parseCodexJsonLine,
   parseCodexRolloutLine,
@@ -642,4 +645,162 @@ test('parseRateLimitReset parses reset timestamps and transient reconnect error 
     fs.rmSync(workspaceDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+function roundFixture(t) {
+  const root = makeTempGitWorkspace();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-round-'));
+  const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+  const targets = [];
+  t.after(async () => {
+    try {
+      for (const { missionId, taskId } of targets) {
+        await engine.waitForCodex(missionId, taskId, 10);
+      }
+    } finally {
+      for (const dir of [root, dataDir]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+  function create(workspacePath = root) {
+    const mission = engine.createMission({
+      title: 'Round lifecycle', goal: 'Implement add', workspacePath,
+      tasks: [{ title: 'Add', description: 'Create calc.mjs', acceptanceCriteria: ['Adds two numbers'] }],
+    });
+    const target = { missionId: mission.id, taskId: mission.tasks[0].id, instructions: 'FORCE_GOOD' };
+    targets.push(target);
+    return target;
+  }
+  return { root, dataDir, engine, create };
+}
+
+test('concurrent dispatches reserve the same task before baseline capture and start only one R1', async (t) => {
+  const { engine, create } = roundFixture(t);
+  const target = create();
+  const results = await Promise.allSettled([engine.dispatchCodex(target), engine.dispatchCodex(target)]);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected']);
+  assert.match(results[1].reason.message, /already running/);
+  assert.deepEqual(results[0].value.task.rounds.map((r) => r.roundNumber), [1]);
+});
+
+test('missions in sibling Git subdirectories share one worktree lock, including Windows case aliases', async (t) => {
+  const { root, engine, create } = roundFixture(t);
+  const left = path.join(root, 'left');
+  const right = path.join(root, 'right');
+  fs.mkdirSync(left);
+  fs.mkdirSync(right);
+  const first = create(left);
+  const second = create(right);
+  const [owner, blocked] = await Promise.allSettled([engine.dispatchCodex(first), engine.dispatchCodex(second)]);
+  assert.equal(owner.status, 'fulfilled');
+  assert.equal(blocked.status, 'rejected');
+  assert.ok(blocked.reason instanceof WorkspaceBusyError);
+  assert.equal(blocked.reason.code, 'workspace_busy');
+  assert.equal(blocked.reason.holder.missionId, first.missionId);
+  if (process.platform === 'win32') {
+    await assert.rejects(engine.dispatchCodex(create(left.toUpperCase())), {
+      name: 'WorkspaceBusyError', code: 'workspace_busy',
+    });
+  }
+  await engine.waitForCodex(first.missionId, first.taskId, 10);
+  assert.equal((await engine.dispatchCodex(second)).round.roundNumber, 1);
+});
+
+test('a live disk lock blocks dispatch and a dead PID is replaced and cleaned up', async (t) => {
+  const { root, dataDir, engine, create } = roundFixture(t);
+  const target = create();
+  const locks = path.join(dataDir, 'locks');
+  // Use the real lock format and filename, then remove the in-process reservation.
+  const handle = acquireWorkspaceLock({
+    dataDir, workspacePath: root, kind: 'codex', missionId: 'other', taskId: 'other-task', roundNumber: 1,
+  });
+  const file = path.join(locks, fs.readdirSync(locks)[0]);
+  const holder = JSON.parse(fs.readFileSync(file, 'utf8'));
+  handle.release();
+  fs.writeFileSync(file, JSON.stringify({ ...holder, serverPid: process.pid }));
+  await assert.rejects(engine.dispatchCodex(target), { name: 'WorkspaceBusyError', code: 'workspace_busy' });
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ownerId, holder.ownerId);
+
+  const deadPid = 999999;
+  assert.throws(() => process.kill(deadPid, 0), { code: 'ESRCH' });
+  fs.writeFileSync(file, JSON.stringify({ ...holder, serverPid: deadPid }));
+  await engine.dispatchCodex(target);
+  const current = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(current.missionId, target.missionId);
+  assert.equal(current.serverPid, process.pid);
+  await engine.waitForCodex(target.missionId, target.taskId, 10);
+  assert.deepEqual(fs.readdirSync(locks), []);
+});
+
+test('a second store preserves a live round on disk and recovers an orphan as interrupted', async (t) => {
+  const { engine, dataDir, create } = roundFixture(t);
+  const target = create();
+  const { mission, task } = await engine.dispatchCodex(target);
+  const running = structuredClone(mission);
+  const file = path.join(dataDir, 'missions', mission.id, 'mission.json');
+  const before = fs.readFileSync(file, 'utf8');
+  const live = new OrchestratorStore(dataDir).getTask(mission.id, task.id);
+  assert.equal(live.task.status, 'codex_running');
+  assert.equal(live.task.rounds[0].codexRun.status, 'running');
+  assert.notEqual(live.mission.status, 'needs_human');
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+
+  await engine.waitForCodex(mission.id, task.id, 10);
+  engine.store.saveMission(running);
+  const orphan = new OrchestratorStore(dataDir).getTask(mission.id, task.id);
+  assert.equal(orphan.task.rounds[0].codexRun.status, 'interrupted');
+  assert.equal(orphan.task.status, 'failed');
+  assert.equal(orphan.mission.status, 'needs_human');
+});
+
+test('verification and manual approval or rework are blocked during execution', async (t) => {
+  const { engine, create } = roundFixture(t);
+  const { mission, task } = await engine.dispatchCodex(create());
+  await assert.rejects(engine.runVerification(mission.id, task.id, ['node -v']), /still running/);
+  for (const action of ['force_approve', 'add_note_rework']) {
+    await assert.rejects(engine.handleHumanAction({
+      missionId: mission.id, taskId: task.id, action, note: 'Please retry',
+    }), /still running/);
+  }
+  assert.equal(task.status, 'codex_running');
+  assert.equal(task.rounds.length, 1);
+});
+
+test('wait never reports an undispatched task as finished', async (t) => {
+  const { engine, create } = roundFixture(t);
+  const { missionId, taskId } = create();
+  const result = await engine.waitForCodex(missionId, taskId, 0);
+  assert.equal(result.finished, false);
+  assert.equal(result.notDispatched, true);
+  assert.equal(result.timedOut, false);
+});
+
+test('wait stays pending through Git evidence collection and binds R1 independently of active R2', async (t) => {
+  const { engine, create } = roundFixture(t);
+  const target = create();
+  const { missionId, taskId } = target;
+  const { round } = await engine.dispatchCodex(target);
+  let collecting;
+  const observe = () => {
+    if (round.codexRun.status !== 'collecting_evidence') return;
+    engine.store.off('mission:updated', observe);
+    collecting = engine.waitForCodex(missionId, taskId, 0, 1);
+  };
+  engine.store.on('mission:updated', observe);
+  const completed = await engine.waitForCodex(missionId, taskId, 10, 1);
+  assert.ok(collecting, 'must observe the evidence phase');
+  const during = await collecting;
+  assert.equal(during.finished, false);
+  assert.equal(during.evidenceReady, false);
+  assert.equal(completed.evidenceReady, true);
+  assert.ok(completed.evidenceSummary.filesChanged.some((file) => file.path === 'calc.mjs'));
+
+  await engine.dispatchCodex(target);
+  const r1 = await engine.waitForCodex(missionId, taskId, 0, 1);
+  const r2 = await engine.waitForCodex(missionId, taskId, 0, 2);
+  assert.equal(r1.roundNumber, 1);
+  assert.equal(r1.finished, true);
+  assert.equal(r1.codexRun.status, 'completed');
+  assert.equal(r2.roundNumber, 2);
+  assert.equal(r2.finished, false);
+  assert.equal(r2.codexRun.status, 'running');
 });

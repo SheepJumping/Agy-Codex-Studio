@@ -51,7 +51,8 @@ export const DualAgentHeader: React.FC<Props> = ({
   const isCodexRunning =
     activeTask?.status === 'codex_running' ||
     latestRound?.codexRun.status === 'running' ||
-    latestRound?.codexRun.status === 'starting';
+    latestRound?.codexRun.status === 'starting' ||
+    latestRound?.codexRun.status === 'collecting_evidence';
 
   useEffect(() => {
     if (!isCodexRunning) return;
@@ -71,7 +72,9 @@ export const DualAgentHeader: React.FC<Props> = ({
           ? 'info'
           : '';
 
-  const codexStatusLabel = isCodexRunning
+  const codexStatusLabel = latestRound?.codexRun.status === 'collecting_evidence'
+    ? `整理改动 R${latestRound.roundNumber}/${mission.config.maxRoundsPerTask}`
+    : isCodexRunning
     ? `执行中 R${latestRound?.roundNumber ?? 1}/${mission.config.maxRoundsPerTask}`
     : latestRound
       ? `${latestRound.codexRun.status} (R${latestRound.roundNumber}/${mission.config.maxRoundsPerTask})`

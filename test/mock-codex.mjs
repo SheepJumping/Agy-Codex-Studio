@@ -6,6 +6,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const args = process.argv.slice(2);
 const resumeIdx = args.indexOf('resume');
@@ -41,6 +42,14 @@ for await (const chunk of process.stdin) {
   chunks.push(chunk);
 }
 const prompt = Buffer.concat(chunks).toString('utf8');
+
+// Keep a round active until the test releases it, even on fast machines.
+const gate = path.join(cdDir, '.mock-hold');
+const deadline = Date.now() + 10000;
+while (fs.existsSync(gate)) {
+  if (Date.now() >= deadline) throw new Error('Mock Codex gate was not released');
+  await delay(20);
+}
 
 // Record invocation metadata inside .git/ so git status only sees real code changes
 const metaDir = fs.existsSync(path.join(cdDir, '.git')) ? path.join(cdDir, '.git') : cdDir;
@@ -153,10 +162,13 @@ const report = {
 };
 
 // When --output-schema is off (relay mode), simulate markdown + fenced JSON output
-const finalMessageText = hasOutputSchema
+const reportText = hasOutputSchema
   ? JSON.stringify(report)
   : `Done implementing changes.\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\``;
 
+const finalMessageText = prompt.includes('PLAIN_RESPONSE')
+  ? 'Reviewed calc.mjs without a structured report.'
+  : reportText;
 emit({
   type: 'item.completed',
   item: { type: 'agent_message', text: finalMessageText },
