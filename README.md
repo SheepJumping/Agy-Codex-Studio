@@ -75,6 +75,7 @@ Codex 每完成一轮编码，服务端都会自动在工作区独立采集真�
 
 | 维度 | 能力说明 |
 | :--- | :--- |
+| **极简 3 工具 × 省 Token** | 主脑侧收敛为 3 个工具（2 个只读自动放行 + 1 个统一执行入口），**全电脑只需点 1 次「始终允许」即可全自动**；复合快路径 + 紧凑 Markdown 审查包减少 50%+ 轮次与 Token 消耗 |
 | **零配置通用兼容** | 自动读取本机 Codex CLI 配置与登录态，自动区分中转站名称与官方直连（`ChatGPT 官方直连` / `OpenAI 官方直连`），无需在面板维护复杂通道表单 |
 | **口头指定模型与强度** | 默认完全跟随本机 Codex / ChatGPT 客户端设置；想临时切换时直接在对话中说明（如 *“用 `gpt-5.4` 高强度跑”*），主脑自动透传 |
 | **6 站联动交互** | 串行任务条 → 6 站动效工位 → 阶段证据详情三层联动，支持「跟随当前进度」与「全部原始流」一键切换 |
@@ -111,6 +112,12 @@ npm install
 npm run deploy:plugin
 ```
 > **Windows PowerShell 提示**：若系统策略限制 `.ps1` 执行，可将 `npm` 替换为 `npm.cmd`（如 `npm.cmd install`、`npm.cmd run deploy:plugin`）。
+
+### 一次授权，全程全自动（无需额外配置）
+
+插件采用**极简 3 工具架构**：只读工具（`open_dashboard`、`studio_inspect`）均标注标准 `readOnlyHint: true`，在 Antigravity **Auto 模式**下直接免确认放行；全部写入与执行动作收敛在唯一的 `studio_action` 入口中——**首次弹窗选择「是，并始终允许」一次后，后续建任务、派单、校验、打回返工、切换模型全程 0 弹窗全自动运行**。
+
+> 如你使用自定义权限模式，也可在 **Settings → Permissions → MCP tools → Add → Allow** 中直接添加 `agy-codex_orchestrator/*`。
 
 ### 对话示例
 

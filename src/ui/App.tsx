@@ -70,7 +70,7 @@ export function App() {
   }, [callTool, selectedId]);
 
   useEffect(() => {
-    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.0.0' }, {});
+    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.0.1' }, {});
     appRef.current = app;
 
     app.ontoolinput = ({ arguments: args }) => {

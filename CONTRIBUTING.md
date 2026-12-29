@@ -75,23 +75,14 @@ npm run pack:release
 
 ## MCP 工具接口一览
 
+采用**极简 3 工具主脑接口**设计（大幅降低上下文 Schema 占用与授权弹窗次数，所有核心动作均支持复合快路径）：
+
 ### 主脑可见工具 (`model`)
-| 工具名 | 说明 |
-| :--- | :--- |
-| `open_dashboard` | 打开或刷新侧边栏与全局视图工作台（支持 `{}` 空参） |
-| `create_mission` | 创建协同任务、串行子任务队列、验收标准与校验命令 |
-| `update_brain_status` | 更新主脑实时阶段与说明文字 |
-| `dispatch_codex` | 异步派发 Codex CLI 执行指定子任务 |
-| `wait_for_codex` | 阻塞等待轮次结束并自动采集真实 Git Diff 证据 |
-| `run_verification` | 独立运行测试/构建/检查命令并记录退出码与日志 |
-| `get_review_package` | 获取审查数据包（验收标准、Diff、校验结果、上轮遗留问题） |
-| `submit_review` | 提交审查结论（通过推进队列 / 打回自动返工 / 达上限熔断） |
-| `cancel_codex` | 终止运行中的 Codex 进程树 |
-| `list_missions` | 查询历史与活跃协同任务 |
-| `list_codex_profiles` | 列出所有中转站 / 官方连接通道 |
-| `save_codex_profile` | 新增或更新连接通道配置 |
-| `set_default_codex_profile` | 切换全局默认通道 |
-| `set_codex_model` | 按对话要求指定或清空 Codex 模型与推理强度 |
+| 工具名 | 权限注解 | 说明 |
+| :--- | :--- | :--- |
+| `open_dashboard` | `readOnlyHint: true` | 打开或刷新侧边栏与全局视图工作台（支持 `{}` 空参，Auto 模式免确认） |
+| `studio_inspect` | `readOnlyHint: true` | 统一只读查询入口：`wait`（等待轮次）、`review_package`（紧凑审查包）、`list_missions`、`list_profiles`（Auto 模式免确认） |
+| `studio_action` | `readOnlyHint: false` | 统一执行与编排入口（**首次仅需授权 1 次即可全自动运行**）：`start_mission`（建任务并可直接派发首步）、`dispatch`、`verify`（跑校验并同次返回紧凑审查包与 Diff）、`review`（审查并自动返工或连发下一步）、`cancel`、`brain_status`、`configure`（模型/强度/通道配置） |
 
 ### 面板专用工具 (`visibility: ["app"]`)
 `app_get_snapshot`、`app_get_round_detail`、`app_cancel_codex`、`app_human_action`、`app_open_workspace`。
