@@ -150,14 +150,16 @@ body,
 .mission-option-main { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .mission-option-main strong { min-width: 0; max-width: 100%; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 12px; }
 .mission-option-main svg { flex: none; color: var(--text-info); }
-.mission-option-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; color: var(--text-tertiary); font-size: 10.5px; }
-.mission-status { display: inline-flex; align-items: center; gap: 5px; }
+.mission-option-meta { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; color: var(--text-tertiary); font-size: 10.5px; }
+.mission-status { flex: none; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.mission-steps { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mission-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--text-tertiary); }
 .mission-status.running i, .mission-status.reviewing i { background: var(--text-info); }
 .mission-status.completed i { background: var(--text-success); }
 .mission-status.needs_human i { background: var(--text-warning); }
 .mission-status.cancelled i { background: var(--text-danger); }
-.mission-folder { min-width: 0; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
+.mission-folder { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
+.mission-time { flex: none; margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; opacity: 0.9; }
 
 .project-context {
   min-height: 30px;

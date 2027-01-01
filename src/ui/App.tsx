@@ -10,7 +10,7 @@ import { DualAgentHeader } from './components/DualAgentHeader';
 import { HumanControls } from './components/HumanControls';
 import { TaskQueueBar } from './components/TaskQueueBar';
 import { getWorkflowLiveStep, WorkflowStage } from './components/WorkflowStage';
-import { formatMissionMetrics, formatReasoningEffort, formatRoundMetrics, resolveProviderDisplayName } from './plainText';
+import { formatMissionMetrics, formatMissionTimestamp, formatReasoningEffort, formatRoundMetrics, resolveProviderDisplayName } from './plainText';
 import type { DashboardSnapshot, RoundDetailPayload } from './types';
 import { StageDetailPanel } from './components/StageDetailPanel';
 
@@ -280,10 +280,17 @@ export function App() {
                   const selected = item.id === (selectedId ?? missionId);
                   const statusLabel = item.status === 'completed' ? '已完成' : item.status === 'cancelled' ? '已中止' : item.status === 'needs_human' ? '待确认' : '进行中';
                   const folder = item.workspacePath.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).at(-1) || item.workspacePath;
+                  const stamp = formatMissionTimestamp(item.updatedAt);
+                  const timePrefix = item.status === 'completed' ? '完成于' : item.status === 'cancelled' ? '中止于' : '更新于';
                   return <button key={item.id} type="button" role="option" aria-selected={selected} className={`mission-option ${selected ? 'selected' : ''}`}
                     onClick={() => { setSelectedId(item.id); setSelection(undefined); setInspectedStep(undefined); setError(undefined); setMissionMenuOpen(false); }}>
                     <span className="mission-option-main"><strong>{item.title}</strong>{selected && <Check size={16} weight="bold" aria-hidden="true" />}</span>
-                    <span className="mission-option-meta"><span className={`mission-status ${item.status}`}><i />{statusLabel}</span><span>{item.completedTasks}/{item.totalTasks} 步</span><span className="mission-folder" title={item.workspacePath}>{folder}</span></span>
+                    <span className="mission-option-meta">
+                      <span className={`mission-status ${item.status}`}><i />{statusLabel}</span>
+                      <span className="mission-steps">{item.completedTasks}/{item.totalTasks} 步</span>
+                      <span className="mission-folder" title={item.workspacePath}>{folder}</span>
+                      {stamp && <time className="mission-time" dateTime={item.updatedAt} title={`${timePrefix} ${stamp.full}`}>{stamp.short}</time>}
+                    </span>
                   </button>;
                 })}
               </div>}

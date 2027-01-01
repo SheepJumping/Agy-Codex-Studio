@@ -116,3 +116,24 @@ export function formatLimitResetTime(iso?: string): string | undefined {
   if (Number.isNaN(d.getTime())) return undefined;
   return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
 }
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatMissionTimestamp(iso?: string): { short: string; full: string } | undefined {
+  if (!iso) return undefined;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return undefined;
+  const y = d.getFullYear();
+  const m = pad2(d.getMonth() + 1);
+  const day = pad2(d.getDate());
+  const hh = pad2(d.getHours());
+  const mm = pad2(d.getMinutes());
+  const ss = pad2(d.getSeconds());
+  const sameYear = y === new Date().getFullYear();
+  return {
+    short: sameYear ? `${m}-${day} ${hh}:${mm}` : `${y}-${m}-${day} ${hh}:${mm}`,
+    full: `${y}-${m}-${day} ${hh}:${mm}:${ss}`,
+  };
+}
