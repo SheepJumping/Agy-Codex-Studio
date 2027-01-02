@@ -21,8 +21,13 @@ or a dashboard refresh still requires another wait when the round is active.
 ## Start and track the first round
 
 1. Check repository instructions, Git status and verification commands. Plan
-   ordered tasks with testable acceptance criteria. Keep local model and reasoning
-   defaults unless the user requests overrides. The default sandbox is `workspace-write`.
+   ordered, well-scoped tasks with concrete, verifiable acceptance criteria
+   (avoid vague subjective goals that trigger unnecessary rework). For
+   multi-task missions, use fast targeted `verificationCommands` (e.g.
+   `typecheck` or focused tests) per step, and run full `build` / release pack /
+   full test suites via `verify(commands=[...])` on the final task. Keep local
+   model and reasoning defaults unless the user requests overrides. The default
+   sandbox is `workspace-write`.
 2. Call `studio_action` with `action: "start_mission"`, `title`, `goal`,
    `workspacePath`, `tasks`, `verificationCommands` and first-task `instructions`.
    The default `waitSeconds: 0` returns immediately after dispatch. Take
@@ -54,10 +59,21 @@ snapshot. Opening `open_dashboard({})` only displays the overview.
 - Submit `studio_action` with `action: "review"`, `missionId`, `taskId`,
   `expectedRoundNumber`, `verdict`, `summary` and `criteriaResults`. Recheck the
   latest round after a stale review error.
-- Use `approved` only after all checks pass. Include `nextTaskInstructions` to
-  dispatch the next task. For `changes_requested`, give specific `issues` with
-  file, line, severity, description and `requiredFix`. Include cleanup of dead
-  code, temporary files and stale docs as rework. Leave edits to the executor.
+- Use `approved` once all acceptance criteria and verification pass with no
+  `blocker` or `major` defects. Include `nextTaskInstructions` to dispatch the
+  next task.
+- **Rework discipline (minimize wasted rounds & tokens):** Request
+  `changes_requested` ONLY for `blocker` or `major` defects (failed tests/ACs,
+  real bugs/regressions, security/privacy leaks, or leftover temp/dead files).
+  Consolidate ALL required fixes into one crisp rejection (`file`, `line`,
+  `severity`, `description`, `requiredFix`) so Codex resolves them in a single
+  pass. **Never** trigger a rework round solely for `minor` style nitpicks or
+  comment wording — fold trivial polish into `nextTaskInstructions` if another
+  task follows, or approve and note it briefly in the final summary. Leave edits
+  to the executor.
+- On `inspect_failure` caused by rate-limit, quota, auth, or network errors, do
+  NOT blindly re-dispatch immediately; inform the user or pause so tokens and
+  quota are not wasted.
 - Subsequent `dispatch` and auto-dispatch via `review` share a **45-second total
   budget per call** by default, including dispatch time. With `waitSeconds: 0`,
   `execution` is null. Follow `nextAction` using the new target from `execution`,

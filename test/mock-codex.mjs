@@ -75,6 +75,12 @@ if (isResume && prompt.includes('SIMULATE_RELAY_RESUME_FAIL')) {
   process.exit(2);
 }
 
+// Simulate a non-retryable rate-limit error on `codex exec resume`
+if (isResume && prompt.includes('SIMULATE_RESUME_RATE_LIMIT')) {
+  process.stderr.write('HTTP 429 Too Many Requests: You have hit your usage limit. Try again at Jan 2nd, 2027 8:30 PM.\n');
+  process.exit(1);
+}
+
 // Simulate a relay that rejects `--output-schema`
 if (hasOutputSchema && prompt.includes('SIMULATE_SCHEMA_ERROR')) {
   process.stderr.write('HTTP 400: unsupported parameter text.format json_schema\n');

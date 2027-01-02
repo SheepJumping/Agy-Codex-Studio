@@ -17,7 +17,7 @@ export { OrchestratorEngine } from './engine.js';
 export { OrchestratorStore } from './store.js';
 export { ProfileManager, BUILTIN_PROFILES } from './profiles.js';
 export { parseCodexConfigToml, inspectCodexEnvironment, readCodexModelsCache } from './codex-discovery.js';
-export { parseCodexJsonLine, parseRateLimitReset, resolveCodexBinary } from './codex-runner.js';
+export { parseCodexJsonLine, parseRateLimitReset, resolveCodexBinary, isNonRetryableResumeError } from './codex-runner.js';
 export { parseCodexRolloutLine, SubagentRolloutTracker, extractSubagentCollabUpdate } from './subagent-tracker.js';
 export { captureGitBaseline, collectGitEvidence, runVerificationCommand } from './git-evidence.js';
 export { acquireWorkspaceLock, isMissionTaskLockedByLiveProcess, WorkspaceBusyError } from './workspace-lock.js';
@@ -252,7 +252,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
   const server = new Server(
     {
       name: 'agy-codex-orchestrator',
-      version: '1.1.0',
+      version: '1.1.1',
     },
     {
       capabilities: {

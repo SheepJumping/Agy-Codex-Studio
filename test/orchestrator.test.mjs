@@ -11,6 +11,7 @@ import {
   WorkspaceBusyError,
   acquireWorkspaceLock,
   inspectCodexEnvironment,
+  isNonRetryableResumeError,
   parseCodexJsonLine,
   parseCodexRolloutLine,
   SubagentRolloutTracker,
@@ -803,4 +804,60 @@ test('wait stays pending through Git evidence collection and binds R1 independen
   assert.equal(r2.roundNumber, 2);
   assert.equal(r2.finished, false);
   assert.equal(r2.codexRun.status, 'running');
+});
+
+test('resume failure on rate-limit/auth/network error skips blind fresh_retry and preserves session', async () => {
+  assert.equal(isNonRetryableResumeError('HTTP 429 Too Many Requests'), true);
+  assert.equal(isNonRetryableResumeError('401 Unauthorized: invalid_api_key'), true);
+  assert.equal(isNonRetryableResumeError('502 Bad Gateway'), true);
+  assert.equal(isNonRetryableResumeError('ECONNRESET socket hang up'), true);
+  assert.equal(isNonRetryableResumeError('Error: relay does not support previous_response_id resume'), false);
+
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-nonretry-'));
+  try {
+    const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+    const mission = engine.createMission({
+      title: 'Rate limit resume guard',
+      goal: 'Ensure rate limit on resume does not double-burn via fresh_retry',
+      workspacePath: workspaceDir,
+      profileId: 'relay-compat',
+      tasks: [{ title: 'Build add', description: 'Create calc.mjs', acceptanceCriteria: ['add works'] }],
+    });
+    const task = mission.tasks[0];
+
+    await engine.dispatchCodex({
+      missionId: mission.id,
+      taskId: task.id,
+      instructions: 'Implement add(a, b).',
+    });
+    const w1 = await engine.waitForCodex(mission.id, task.id, 30, 1);
+    assert.equal(w1.finished, true);
+    const savedSession = engine.store.getTask(mission.id, task.id).task.codexSessionId;
+    assert.ok(savedSession, 'Round 1 should record codexSessionId');
+
+    await engine.submitReview({
+      missionId: mission.id,
+      taskId: task.id,
+      verdict: 'changes_requested',
+      summary: 'Trigger SIMULATE_RESUME_RATE_LIMIT on rework resume',
+      issues: [{ severity: 'major', title: 'Fix', description: 'Needs fix', requiredFix: 'Apply fix' }],
+    });
+    const w2 = await engine.waitForCodex(mission.id, task.id, 30, 2);
+    assert.equal(w2.finished, true);
+    assert.equal(w2.codexRun?.status, 'failed');
+    assert.equal(w2.codexRun?.mode, undefined);
+    assert.equal(w2.codexRun?.fallbackTriggered, undefined);
+    assert.ok(w2.codexRun?.limitedUntil, 'Should parse rate-limit reset timestamp');
+    assert.equal(
+      engine.store.getTask(mission.id, task.id).task.codexSessionId,
+      savedSession,
+      'Must preserve codexSessionId for future resume once rate limit clears',
+    );
+    const lastCall = JSON.parse(fs.readFileSync(path.join(workspaceDir, '.git', 'mock-codex-last-call.json'), 'utf8'));
+    assert.equal(lastCall.isResume, true, 'Must NOT have spawned a fresh_retry fallback call');
+  } finally {
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
 });

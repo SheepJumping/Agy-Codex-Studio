@@ -85,7 +85,8 @@ export function buildInitialTaskPrompt(
     `# Role & Collaboration Protocol`,
     `You are acting as the Executor (Codex) in an Antigravity-Brain + Codex-Executor workflow.`,
     `Antigravity (Brain) will independently inspect your real git diff and run verification commands after you finish.`,
-    `Do NOT fabricate test outputs or skip edge cases; report honestly if anything is blocked.`,
+    `Stay strictly scoped to this subtask, clean up any dead code or temp files you introduce, and do NOT fabricate outputs or skip edge cases.`,
+    `Run fast targeted checks to verify your edits, and avoid redundant full packaging/slow suites that Brain will run independently.`,
     ``,
     `## Overall Mission`,
     `- Title: ${mission.title}`,
@@ -206,7 +207,7 @@ export function buildReworkPrompt(
   sections.push(
     '',
     '## Instructions',
-    'Inspect the existing changes in the workspace, fix every BLOCKER and MAJOR issue above completely without regressing previously passing criteria, and re-verify your changes.',
+    'Inspect the existing changes in the workspace, fix every BLOCKER and MAJOR issue above completely in one pass without regressing previously passing criteria, run targeted checks, and only address listed MINOR notes if trivial while touching the same files.',
   );
 
   if (!useOutputSchema) {

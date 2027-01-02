@@ -490,6 +490,38 @@ function looksLikeSchemaError(text: string): boolean {
   );
 }
 
+export function isNonRetryableResumeError(text: string): boolean {
+  if (!text) return false;
+  if (parseRateLimitReset(text)) return true;
+  const lower = text.toLowerCase();
+  return (
+    /\b(401|403|429|502|503|504)\b/.test(lower) ||
+    lower.includes('rate limit') ||
+    lower.includes('rate_limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('usage limit') ||
+    lower.includes('insufficient_quota') ||
+    lower.includes('insufficient quota') ||
+    lower.includes('insufficient balance') ||
+    lower.includes('billing') ||
+    lower.includes('invalid_api_key') ||
+    lower.includes('invalid api key') ||
+    lower.includes('unauthorized') ||
+    lower.includes('authentication failed') ||
+    lower.includes('account_deactivated') ||
+    lower.includes('token expired') ||
+    lower.includes('bad gateway') ||
+    lower.includes('service unavailable') ||
+    lower.includes('gateway timeout') ||
+    lower.includes('econnrefused') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('enotfound') ||
+    lower.includes('socket hang up') ||
+    lower.includes('network error')
+  );
+}
+
 export interface DispatchOptions {
   missionId: string;
   taskId: string;
@@ -1051,7 +1083,9 @@ export class CodexRunner {
         return;
       }
 
-      // Automatic Relay Compatibility Fallback #2: `codex exec resume` failed -> fresh retry.
+      // Automatic Relay Compatibility Fallback #2: `codex exec resume` failed -> fresh retry
+      // ONLY for session/resume incompatibilities; skip on rate-limit, auth, quota, or network failures
+      // so we never double-burn full-context tokens or wipe a resumable session.
       if (
         !wasCancelled &&
         failed &&
@@ -1060,25 +1094,37 @@ export class CodexRunner {
         !ctx.attemptedResumeFallback &&
         ctx.fallbackFreshPrompt
       ) {
-        round.codexRun.fallbackTriggered = 'resume_to_fresh_retry';
-        round.promptSent = ctx.fallbackFreshPrompt;
-        task.codexSessionId = undefined;
-        this.store.appendEvent(eventsFile, {
-          id: makeId('evt'),
-          ts: nowIso(),
-          actor: 'system',
-          kind: 'status',
-          title: `Auto-fallback: codex exec resume failed (exit ${exitCode ?? 'err'}) -> retrying as fresh session with full review context`,
-          detail: truncateText(combinedError, 600),
-          status: 'warn',
-        });
-        this.spawnAttempt({
-          ...ctx,
-          mode: 'fresh_retry',
-          prompt: ctx.fallbackFreshPrompt,
-          attemptedResumeFallback: true,
-        });
-        return;
+        if (isNonRetryableResumeError(combinedError)) {
+          this.store.appendEvent(eventsFile, {
+            id: makeId('evt'),
+            ts: nowIso(),
+            actor: 'system',
+            kind: 'status',
+            title: 'Skipped fresh_retry fallback: non-retryable rate-limit, auth, or network error (session preserved)',
+            detail: truncateText(combinedError, 600),
+            status: 'warn',
+          });
+        } else {
+          round.codexRun.fallbackTriggered = 'resume_to_fresh_retry';
+          round.promptSent = ctx.fallbackFreshPrompt;
+          task.codexSessionId = undefined;
+          this.store.appendEvent(eventsFile, {
+            id: makeId('evt'),
+            ts: nowIso(),
+            actor: 'system',
+            kind: 'status',
+            title: `Auto-fallback: codex exec resume failed (exit ${exitCode ?? 'err'}) -> retrying as fresh session with full review context`,
+            detail: truncateText(combinedError, 600),
+            status: 'warn',
+          });
+          this.spawnAttempt({
+            ...ctx,
+            mode: 'fresh_retry',
+            prompt: ctx.fallbackFreshPrompt,
+            attemptedResumeFallback: true,
+          });
+          return;
+        }
       }
 
       if (fs.existsSync(lastMessagePath)) {
