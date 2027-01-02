@@ -34,7 +34,7 @@ function normalizeStatus(raw: unknown): CodexSubagentStatus | undefined {
   }
 }
 
-export function extractSubagentCollabUpdate(eventType: string, item: Obj): SubagentCollabUpdate | undefined {
+export function extractSubagentCollabUpdate(_eventType: string, item: Obj): SubagentCollabUpdate | undefined {
   const tool = str(item.tool, item.tool_name, item.name) ?? '';
   const itemType = str(item.type) ?? '';
   const tools = new Set(['spawn_agent', 'send_input', 'send_message', 'wait', 'wait_agent', 'resume_agent', 'close_agent']);

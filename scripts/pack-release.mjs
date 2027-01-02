@@ -139,9 +139,13 @@ if (findings.length > 0) {
   process.exit(1);
 }
 
-// Create release ZIP archive
+// Remove stale release archives before creating the current ZIP archive
+for (const entry of fs.readdirSync(releaseRoot, { withFileTypes: true })) {
+  if (entry.isFile() && entry.name.startsWith(`${pluginId}-v`) && entry.name.endsWith('.zip')) {
+    fs.rmSync(path.join(releaseRoot, entry.name), { force: true });
+  }
+}
 const zipPath = path.join(releaseRoot, `${pluginId}-v${version}.zip`);
-fs.rmSync(zipPath, { force: true });
 
 let zipCreated = false;
 try {

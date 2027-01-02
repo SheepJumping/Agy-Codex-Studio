@@ -90,19 +90,17 @@ npm run pack:release
 1. `start_mission` 带 `instructions` 时默认 `waitSeconds: 0`。取返回的 `missionId` 和 `dispatched` 中的任务、轮次，并行调用 `open_dashboard({ missionId })` 与 `studio_inspect({ action: "wait", missionId, taskId, roundNumber })`。以较新的 `wait` 为准。空参看板不提示等待，无效 ID 返回错误。
 2. 未派单返回 `notDispatched: true`，采证结束前 `finished` 保持为 `false`。按轮号查询，避免 R2 覆盖 R1 的结果。`dispatch` 和 `review` 自动派单默认每次使用 45 秒总预算，包含派发耗时。
 3. 遵循 `nextAction`。遇到 `wait` 继续等同一轮，`verify` 运行校验，`inspect_failure` 检查失败原因，`ask_user` 请求决策，`stop` 停止，`done` 汇总交付。MCP 无自动唤醒，本会话派发的轮次在运行或采证时严禁结束回合。
-4. 只读 `review_package` 缺少 `structuredReport.summary` 时用 `lastMessage` 展示正文。提交评审携带 `expectedRoundNumber`。若返回 `reviewCommitted: true` 和 `dispatchError`，排除冲突后仅重试派单。
+4. 只读轮次在 `wait` 完成时直接内联返回剥离末尾 JSON 报告后的完整 Markdown 正文（上限 12,000 字）。多子任务聚焦 `Files Changed This Round` 与自动 `Hygiene Warnings`。提交评审携带 `expectedRoundNumber`，`approved` 需显式覆盖全部 AC 为 `passed: true`（仅 `takenOverByBrain: true` 允许省略）。若返回 `reviewCommitted: true` 和 `dispatchError`，排除冲突后仅重试派单。
 5. 同一任务原子占用，派单和校验按 Git 工作树根互斥。共享数据目录的实例遇活锁返回 `workspace_busy`，自动清理僵尸锁。启动时保留有活锁的运行任务，无活锁的遗留轮次恢复为 `interrupted`。只允许 `research`、`browser` 子代理只读并行，禁止并发写文件或修改测试缓存。
 
 ### 面板专用工具 (`visibility: ["app"]`)
 `app_get_snapshot`、`app_get_round_detail`、`app_cancel_codex`、`app_human_action`、`app_open_workspace`、`app_delete_mission`。删除接口接收 `missionId` 或 `pruneCompleted: true`，批量清理可按 `workspacePath` 限定范围。返回 `deletedIds` 和更新后的 `snapshot`。
 
-## v1.2.0 回归与发布
+## 回归测试与发布（v1.3.0）
 
-测试使用构建后的服务端和临时 mock 工作区。日常修改后先运行 `npm run build` 再运行 `npm test`。Windows 下还会检查路径大小写互斥。
+测试使用构建后的服务端和临时 mock 工作区。日常修改后先运行 `npm run build` 再运行 `npm test`（当前共 54 项自动化测试，Windows 下同步验证路径大小写互斥）。
 
-- 检查子代理 `exec` 计数、外壳前缀清洗和 Fernet 密文脱敏。无 `HEAD` 时按大小与修改时间比较未跟踪文件，状态预览仅展示前 80 条，差集采证覆盖完整列表。
-- 模型 404 应保留会话并提示缓存候选模型。Official 未配置 `baseUrl` 时，子进程不应继承 `OPENAI_BASE_URL`。
-- 验证历史筛选与清理范围。创建任务时按 `AGY_CODEX_MAX_MISSIONS` 保留最近的已完成和已中止记录，默认跨工作区共 60 条。活跃任务受保护。
-- 检查 JSONL 增量读取和 `lastActivityAt`。看板运行时每 1.5 秒轮询，空闲时每 10 秒轮询，隐藏时暂停。静默满 180 秒、单轮满 15 分钟或消耗达到 1000 万 Token 时应提示。检查第 4、6 站的只读评审正文和成果图定位。
+- 覆盖验证职责拆分（`executorChecks` / `read-only` 零测试指令）、返工失败日志回灌（脱敏 + 首尾摘录）、AC 完整性强校验、`targetFiles` 与 0-Token 卫生巡检、≤900 字上步交接包、`wait` 120s/150s 与只读全文直出、可选 `failFast`。
+- 覆盖失败归因大白话分类、`retry_round` 一键重试与跨通道切换、`takenOverByBrain` 主脑接管结单、Mission 累计总账、本轮增量 Diff 分组，以及历史清理、工作树根锁、L1+L2 子代理追踪。
 
-发布前依次运行 `npm run typecheck`、`npm run pack:release`、`npm test` 和 `git diff --check`。确认隐私审计通过且生成 `release/agy-codex-v1.2.0.zip`。
+发布前依次运行 `npm run typecheck`、`npx tsc --noEmit --noUnusedLocals --noUnusedParameters`、`npm run pack:release`、`npm test` 和 `git diff --check`。确认隐私审计通过且生成最新 `release/agy-codex-v*.zip`（旧版压缩包会自动清理）。
