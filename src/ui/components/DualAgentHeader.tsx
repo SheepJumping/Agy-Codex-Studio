@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Brain, Cpu, Sparkle, TerminalWindow } from '@phosphor-icons/react';
-import { formatCurrentActivity, formatLimitResetTime, roundTokenTotal } from '../plainText';
+import { classifyRunError, formatCurrentActivity, formatLimitResetTime, roundTokenTotal } from '../plainText';
 import type { BrainPhase, MissionRecord, TaskRecord } from '../types';
 
 interface Props {
@@ -62,6 +62,9 @@ export const DualAgentHeader: React.FC<Props> = ({
   const elapsedSec = run ? Math.max(0, Math.floor((end - Date.parse(run.startedAt)) / 1000)) : NaN;
   const idleSec = isCodexRunning && run ? Math.floor((now - Date.parse(run.lastActivityAt ?? run.startedAt)) / 1000) : 0;
   const highUsage = elapsedSec >= 15 * 60 || (latestRound && roundTokenTotal(latestRound) >= 10_000_000);
+  const runError = !isCodexRunning && (run?.status === 'failed' || run?.status === 'interrupted')
+    ? classifyRunError(run.error)
+    : undefined;
   const brainInfo = BRAIN_PHASE_LABELS[mission.brainState.phase];
 
   const codexTone = isCodexRunning
@@ -142,6 +145,15 @@ export const DualAgentHeader: React.FC<Props> = ({
           <div className="agent-message">
             {run ? formatCurrentActivity(run.currentActivity) : '等待主脑派发任务…'}
           </div>
+          {runError && (
+            <details className="run-error-box">
+              <summary>
+                <strong>{runError.title}</strong>
+                <span>{runError.hint}</span>
+              </summary>
+              <pre className="code-pre">{runError.raw}</pre>
+            </details>
+          )}
           {idleSec >= 180 && <span className="pill warning agent-notice">已静默 {formatElapsed(idleSec)}，可查看日志或中止</span>}
           {highUsage && <span className="pill warning agent-notice">本轮耗时/消耗较高，注意是否陷入反复试错</span>}
           <div className="agent-submeta">

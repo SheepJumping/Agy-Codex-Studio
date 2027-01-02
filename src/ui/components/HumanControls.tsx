@@ -1,27 +1,54 @@
 import { useState } from 'react';
-import type { TaskRecord } from '../types';
+import { classifyRunError, resolveProviderDisplayName } from '../plainText';
+import type { CodexConnectionProfile, TaskRecord } from '../types';
 
 interface Props {
   task: TaskRecord;
   maxRounds: number;
   busy: boolean;
   canMessageBrain: boolean;
+  profiles?: CodexConnectionProfile[];
+  currentProfileId?: string;
   onStopCodex: () => void;
   onAction: (
-    action: 'extend_rounds' | 'force_approve' | 'add_note_rework' | 'message',
+    action: 'extend_rounds' | 'force_approve' | 'add_note_rework' | 'retry_round' | 'message',
     note: string,
+    profileId?: string,
   ) => Promise<boolean>;
 }
 
-export function HumanControls({ task, maxRounds, busy, canMessageBrain, onStopCodex, onAction }: Props) {
+export function HumanControls({
+  task,
+  maxRounds,
+  busy,
+  canMessageBrain,
+  profiles = [],
+  currentProfileId,
+  onStopCodex,
+  onAction,
+}: Props) {
   const [note, setNote] = useState('');
   const latestRun = task.rounds.at(-1)?.codexRun;
   const isRunning = task.status === 'codex_running' || latestRun?.status === 'starting' || latestRun?.status === 'running' || latestRun?.status === 'collecting_evidence';
   const isBlocked = task.status === 'blocked_max_rounds';
   const canEdit = !isRunning && task.status !== 'verifying';
+  const canRetry = task.status !== 'approved' && (task.status === 'failed' || task.status === 'cancelled' ||
+    latestRun?.status === 'interrupted' || latestRun?.status === 'failed' || latestRun?.status === 'cancelled');
 
-  async function trigger(action: Parameters<Props['onAction']>[0]) {
-    if (await onAction(action, note.trim())) setNote('');
+  const activeProfileId = latestRun?.profileId ?? currentProfileId;
+  const currentType = profiles.find((p) => p.id === activeProfileId)?.providerType ?? latestRun?.providerType;
+  const backupProfiles = profiles
+    .filter((p) => p.id !== activeProfileId)
+    .sort((a, b) => Number(a.providerType === currentType) - Number(b.providerType === currentType));
+  const [selectedBackupId, setSelectedBackupId] = useState<string>('');
+  const backupId = backupProfiles.some((p) => p.id === selectedBackupId)
+    ? selectedBackupId
+    : backupProfiles[0]?.id;
+  const selectedBackup = backupProfiles.find((p) => p.id === backupId);
+  const channelError = classifyRunError(latestRun?.error)?.isChannelError ?? false;
+
+  async function trigger(action: Parameters<Props['onAction']>[0], profileId?: string) {
+    if (await onAction(action, note.trim(), profileId)) setNote('');
   }
 
   return (
@@ -51,6 +78,41 @@ export function HumanControls({ task, maxRounds, busy, canMessageBrain, onStopCo
         )}
         {canEdit && (
           <>
+            {canRetry && (
+              <button type="button" className={channelError && selectedBackup ? 'btn' : 'btn primary'} onClick={() => trigger('retry_round')} disabled={busy}>
+                重试本轮
+              </button>
+            )}
+            {canRetry && selectedBackup && (
+              <span className="channel-switch-group">
+                {backupProfiles.length > 1 && (
+                  <select
+                    className="channel-select"
+                    aria-label="选择备用通道"
+                    value={backupId}
+                    onChange={(e) => setSelectedBackupId(e.target.value)}
+                    disabled={busy}
+                  >
+                    {backupProfiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {resolveProviderDisplayName(p)}（{p.name}）
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  className={channelError ? 'btn primary' : 'btn'}
+                  title={`切换到备用通道「${selectedBackup.name}」并重新执行本轮`}
+                  onClick={() => trigger('retry_round', selectedBackup.id)}
+                  disabled={busy}
+                >
+                  {backupProfiles.length === 1
+                    ? `切「${resolveProviderDisplayName(selectedBackup)}」重试`
+                    : '切通道重试'}
+                </button>
+              </span>
+            )}
             {isBlocked && (
               <button type="button" className="btn primary" onClick={() => trigger('extend_rounds')} disabled={busy}>
                 +2 轮继续

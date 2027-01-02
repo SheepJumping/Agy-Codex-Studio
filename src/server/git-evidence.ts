@@ -12,6 +12,7 @@ export interface GitBaseline {
   workspaceRoot?: string;
   baseHead?: string;
   gitStatusBefore: string[];
+  fileFingerprints?: Record<string, { size: number; mtimeMs: number; status: string }>;
   untrackedSnapshot?: Record<string, { size: number; mtimeMs: number }>;
 }
 
@@ -41,19 +42,27 @@ async function runGit(workspacePath: string, args: string[], timeoutMs = 15000):
 
 async function readGitStatus(root: string) {
   const status = await runGit(root, ['status', '--porcelain', '-z', '-uall']);
-  if (!status.ok) return [];
+  if (!status.ok) throw new Error(`git status failed: ${status.stderr}`);
   const records = status.stdout.split('\0');
-  const entries = [];
+  const entries = new Map<string, { code: string; relPath: string; original?: string; display: string }>();
   for (let i = 0; i < records.length; i++) {
     const line = records[i];
     if (line.length < 4) continue;
     const code = line.slice(0, 2);
     const relPath = line.slice(3);
     // With -z, renames and copies put the original path in the next record.
-    const display = /[RC]/.test(code) ? `${code} ${records[++i]} -> ${relPath}` : line;
-    entries.push({ code, relPath, display });
+    const original = /[RC]/.test(code) ? records[++i] : undefined;
+    const display = original ? `${code} ${original} -> ${relPath}` : line;
+    // A staged deletion can also be untracked at the same path.
+    const previous = entries.get(relPath);
+    if (previous) {
+      previous.code += code;
+      previous.display += `\n${display}`;
+    } else {
+      entries.set(relPath, { code, relPath, original, display });
+    }
   }
-  return entries;
+  return [...entries.values()];
 }
 
 function statusPreview(entries: { display: string }[]): string[] {
@@ -63,14 +72,9 @@ function statusPreview(entries: { display: string }[]): string[] {
   return lines;
 }
 
-function fingerprint(root: string, relPath: string) {
-  try {
-    const { size, mtimeMs } = fs.statSync(path.join(root, relPath));
-    return { size, mtimeMs };
-  } catch {
-    // The file may have disappeared or become inaccessible since git status.
-    return undefined;
-  }
+function fingerprint(root: string, relPath: string, status: string) {
+  const stat = fs.lstatSync(path.join(root, relPath), { throwIfNoEntry: false });
+  return stat ? { size: stat.size, mtimeMs: stat.mtimeMs, status } : { size: -1, mtimeMs: -1, status };
 }
 
 export async function captureGitBaseline(workspacePath: string): Promise<GitBaseline> {
@@ -81,18 +85,21 @@ export async function captureGitBaseline(workspacePath: string): Promise<GitBase
 
   const head = await runGit(workspaceRoot, ['rev-parse', '--short', 'HEAD']);
   const entries = await readGitStatus(workspaceRoot);
+  const fileFingerprints = Object.fromEntries(entries.map(({ code, relPath }) =>
+    [relPath, fingerprint(workspaceRoot, relPath, code)]));
   const baseline: GitBaseline = {
     isGitRepo: true,
     workspaceRoot,
     baseHead: head.ok ? head.stdout.trim() : undefined,
     gitStatusBefore: statusPreview(entries),
+    fileFingerprints,
   };
   if (!baseline.baseHead) {
     const snapshot: NonNullable<GitBaseline['untrackedSnapshot']> = Object.create(null);
     for (const { code, relPath } of entries) {
       if (code !== '??') continue;
-      const stat = fingerprint(workspaceRoot, relPath);
-      if (stat) snapshot[relPath] = stat;
+      const { size, mtimeMs } = fileFingerprints[relPath];
+      snapshot[relPath] = { size, mtimeMs };
     }
     baseline.untrackedSnapshot = snapshot;
   }
@@ -101,9 +108,9 @@ export async function captureGitBaseline(workspacePath: string): Promise<GitBase
 
 function mapPorcelainStatus(code: string): FileChangeStat['status'] {
   const c = code.trim();
-  if (code === '??') return 'untracked';
-  if (c.includes('A')) return 'added';
+  if (code.endsWith('??')) return 'untracked';
   if (c.includes('D')) return 'deleted';
+  if (c.includes('A')) return 'added';
   if (c.includes('R')) return 'renamed';
   if (c.includes('M')) return 'modified';
   return 'unknown';
@@ -158,6 +165,7 @@ export async function collectGitEvidence(
   baseline: GitBaseline,
   diffPatchFile: string,
   writePatch: (file: string, content: string) => void,
+  options?: { readOnly?: boolean; targetFiles?: string[] },
 ): Promise<RoundEvidence> {
   const collectedAt = new Date().toISOString();
   if (!baseline.isGitRepo) {
@@ -175,20 +183,49 @@ export async function collectGitEvidence(
   const workspaceRoot = baseline.workspaceRoot ?? (await resolveGitWorktreeRoot(workspacePath)) ?? path.resolve(workspacePath);
 
   const gitStatusAfter = await readGitStatus(workspaceRoot);
+  const before = baseline.fileFingerprints ?? baseline.untrackedSnapshot;
+  const disappeared = new Set(Object.keys(before ?? {}));
+  const changed = new Set<string>();
+  for (const { code, relPath } of gitStatusAfter) {
+    disappeared.delete(relPath);
+    const prior = before?.[relPath];
+    const after = fingerprint(workspaceRoot, relPath, code);
+    if (!prior || (baseline.fileFingerprints?.[relPath]?.status ?? '??') !== code ||
+        prior.size !== after.size || prior.mtimeMs !== after.mtimeMs) {
+      changed.add(relPath);
+    }
+  }
+  for (const file of disappeared) changed.add(file);
+  const evidence: RoundEvidence = {
+    isGitRepo: true,
+    baseHead: baseline.baseHead,
+    gitStatusBefore: baseline.gitStatusBefore,
+    gitStatusAfter: statusPreview(gitStatusAfter),
+    filesChanged: [],
+    thisRoundFiles: [...changed],
+    diffStat: 'No working tree changes detected (read-only).',
+    collectedAt,
+    verificationRuns: [],
+  };
+  if (options?.readOnly && !changed.size) return evidence;
 
-  // Use git diff HEAD when HEAD exists, otherwise git diff
-  const diffArgs = baseline.baseHead ? ['diff', 'HEAD'] : ['diff'];
-  const numstatArgs = baseline.baseHead ? ['diff', '--numstat', 'HEAD'] : ['diff', '--numstat'];
-  const statArgs = baseline.baseHead ? ['diff', '--stat', 'HEAD'] : ['diff', '--stat'];
-
-  const [diffRes, numstatRes, statRes] = await Promise.all([
-    runGit(workspaceRoot, diffArgs, 20000),
-    runGit(workspaceRoot, numstatArgs, 15000),
-    runGit(workspaceRoot, statArgs, 15000),
+  const tracked = baseline.baseHead ? gitStatusAfter.filter(({ code }) => code !== '??') : [];
+  const touched = tracked.filter(({ relPath }) => changed.has(relPath));
+  const touchedPaths = touched.flatMap(({ relPath, original }) =>
+    original ? [original, relPath] : [relPath]);
+  const paths = touched.length === tracked.length ? [] : touchedPaths;
+  const [diffRes, numstatRes, statRes, checkRes] = await Promise.all([
+    touched.length ? runGit(workspaceRoot, ['--literal-pathspecs', 'diff', 'HEAD', '--', ...paths], 20000) : undefined,
+    tracked.length ? runGit(workspaceRoot, ['diff', '--numstat', 'HEAD']) : undefined,
+    touched.length ? runGit(workspaceRoot, ['--literal-pathspecs', 'diff', '--stat', 'HEAD', '--', ...paths]) : undefined,
+    !options?.readOnly && touchedPaths.length
+      ? runGit(workspaceRoot, ['--literal-pathspecs', 'diff', '--check', 'HEAD', '--', ...touchedPaths])
+      : undefined,
   ]);
+  if (diffRes && !diffRes.ok) throw new Error(`git diff failed: ${diffRes.stderr}`);
 
   const numstatMap = new Map<string, { additions: number; deletions: number }>();
-  if (numstatRes.ok) {
+  if (numstatRes?.ok) {
     for (const line of numstatRes.stdout.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const parts = line.split('\t');
@@ -201,60 +238,65 @@ export async function collectGitEvidence(
     }
   }
 
-  const filesChanged: FileChangeStat[] = [];
-  const untrackedPatches: string[] = [];
+  const { filesChanged } = evidence;
+  const newFilePatches: string[] = [];
 
   for (const { code, relPath } of gitStatusAfter) {
     const status = mapPorcelainStatus(code);
-    if (status === 'untracked') {
-      const before = !baseline.baseHead && baseline.untrackedSnapshot?.[relPath];
-      if (before) {
-        const after = fingerprint(workspaceRoot, relPath);
-        if (!after || (before.size === after.size && before.mtimeMs === after.mtimeMs)) continue;
-      }
-      const untracked = formatUntrackedFileDiff(workspaceRoot, relPath);
-      filesChanged.push({
-        path: relPath,
-        status: 'untracked',
-        additions: untracked.additions,
-        deletions: 0,
-      });
-      if (untracked.patch) {
-        untrackedPatches.push(untracked.patch);
-      }
-    } else {
-      const counts = numstatMap.get(relPath) ?? { additions: 0, deletions: 0 };
-      filesChanged.push({
-        path: relPath,
-        status,
-        additions: counts.additions,
-        deletions: counts.deletions,
-      });
+    if (!baseline.baseHead && status === 'untracked' && !changed.has(relPath)) continue;
+    let counts = numstatMap.get(relPath) ?? { additions: 0, deletions: 0 };
+    // Before the first commit even staged additions have no HEAD to diff against.
+    if (changed.has(relPath) && (status === 'untracked' || (!baseline.baseHead && status === 'added'))) {
+      const added = formatUntrackedFileDiff(workspaceRoot, relPath);
+      counts = { additions: added.additions, deletions: counts.deletions };
+      if (added.patch) newFilePatches.push(added.patch);
     }
+    filesChanged.push({ path: relPath, status, ...counts });
   }
 
-  const combinedPatch = [diffRes.stdout.trimEnd(), ...untrackedPatches]
+  for (const file of disappeared) {
+    const status = fs.existsSync(path.join(workspaceRoot, file)) ? 'restored' : 'deleted';
+    filesChanged.push({ path: file, status, additions: 0, deletions: 0 });
+  }
+  const combinedPatch = [diffRes?.stdout.trimEnd() ?? '', ...newFilePatches]
     .filter((s) => s.length > 0)
     .join('\n\n');
 
   writePatch(diffPatchFile, combinedPatch);
 
-  const untrackedSummary =
-    untrackedPatches.length > 0
-      ? `\nUntracked new files: ${untrackedPatches.length}`
-      : '';
-  const diffStat = ((statRes.stdout || '').trim() + untrackedSummary).trim() || 'No working tree changes detected.';
+  if (!options?.readOnly && changed.size) {
+    const warnings: string[] = [];
+    const normalize = (file: string) => path.resolve(workspaceRoot, file.replace(/\\/g, '/')).replace(/\\/g, '/').toLowerCase();
+    const targets = options?.targetFiles?.filter((file) => file.trim()).map(normalize);
+    if (targets?.length) {
+      const outside = [...changed].filter((file) => {
+        const name = normalize(file);
+        return !targets.some((target) => name === target || name.startsWith(`${target}/`));
+      });
+      if (outside.length) warnings.push(`Out-of-scope edits (advisory): ${outside.join(', ')}`);
+    }
+    if (/^\+[ \t]*(?:<<<<<<<|=======|>>>>>>>)(?:\s|$)/m.test(combinedPatch)) {
+      warnings.push('New Git conflict markers detected in added lines.');
+    }
+    if (checkRes && !checkRes.ok) {
+      const summary = (checkRes.stdout.trim() || checkRes.stderr.trim()).split(/\r?\n/).slice(0, 6).join(' ').slice(0, 500);
+      warnings.push(`git diff --check (whitespace or conflict markers): ${summary}`);
+    }
+    const temporary = filesChanged.filter(({ path: file, status }) =>
+      changed.has(file) && status !== 'deleted' && /(?:^|[\\/])(?:\.tmp[\\/]|debug-[^\\/]*\.mjs$)|\.(?:tmp|bak|orig)$/i.test(file));
+    if (temporary.length) warnings.push(`Temporary files left behind: ${temporary.map((f) => f.path).join(', ')}`);
+    if (warnings.length) evidence.hygieneWarnings = warnings;
+  }
+
+  const newFileSummary = newFilePatches.length ? `${baseline.baseHead ? 'Untracked new' : 'New'} files: ${newFilePatches.length}` : '';
+  const removedSummary = disappeared.size ? `Restored or removed paths: ${disappeared.size}` : '';
+  const diffStat = [statRes?.stdout.trim(), newFileSummary, removedSummary].filter(Boolean).join('\n') || 'No working tree changes detected.';
 
   return {
-    isGitRepo: true,
-    baseHead: baseline.baseHead,
-    gitStatusBefore: baseline.gitStatusBefore,
-    gitStatusAfter: statusPreview(gitStatusAfter),
-    filesChanged,
+    ...evidence,
+    priorUnchangedCount: filesChanged.length - changed.size,
     diffStat,
     diffPatchFile,
-    collectedAt,
-    verificationRuns: [],
   };
 }
 
@@ -287,9 +329,10 @@ export function killProcessTree(pid: number): void {
   }
 }
 
-function tailString(text: string, maxChars = 8000): string {
+function verificationOutput(text: string, maxChars = 8000): string {
   if (text.length <= maxChars) return text;
-  return `... [truncated ${text.length - maxChars} chars] ...\n` + text.slice(-maxChars);
+  const half = Math.floor(maxChars / 2);
+  return `${text.slice(0, half)}\n... [truncated] ...\n${text.slice(-half)}`;
 }
 
 export async function runVerificationCommand(
@@ -320,11 +363,11 @@ export async function runVerificationCommand(
 
     child.stdout?.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
-      if (stdout.length > 100_000) stdout = stdout.slice(-50_000);
+      if (stdout.length > 100_000) stdout = verificationOutput(stdout, 50_000);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr += chunk.toString('utf8');
-      if (stderr.length > 100_000) stderr = stderr.slice(-50_000);
+      if (stderr.length > 100_000) stderr = verificationOutput(stderr, 50_000);
     });
 
     child.on('error', (err) => {
@@ -335,8 +378,8 @@ export async function runVerificationCommand(
         exitCode: -1,
         passed: false,
         durationMs: Date.now() - started,
-        stdoutTail: tailString(stdout),
-        stderrTail: tailString(stderr + `\nProcess error: ${err.message}`),
+        stdoutTail: verificationOutput(stdout),
+        stderrTail: verificationOutput(stderr + `\nProcess error: ${err.message}`),
         ranAt,
       });
     });
@@ -351,8 +394,8 @@ export async function runVerificationCommand(
         exitCode: effectiveCode,
         passed: !timedOut && code === 0,
         durationMs: Date.now() - started,
-        stdoutTail: tailString(stdout),
-        stderrTail: tailString(stderr + timeoutNote),
+        stdoutTail: verificationOutput(stdout),
+        stderrTail: verificationOutput(stderr + timeoutNote),
         ranAt,
       });
     });

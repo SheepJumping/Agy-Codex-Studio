@@ -134,16 +134,97 @@ export function formatRoundMetrics(round?: RoundRecord): string | undefined {
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
+export interface RunErrorClassification {
+  title: string;
+  hint: string;
+  raw: string;
+  isChannelError: boolean;
+}
+
+export function classifyRunError(error?: string): RunErrorClassification | undefined {
+  const raw = error?.trim();
+  if (!raw) return undefined;
+  const lower = raw.toLowerCase();
+  if (lower.includes('insufficient balance') || lower.includes('insufficient_quota') || lower.includes('billing') || /\b402\b/.test(lower)) {
+    return {
+      title: '中转站或账户余额不足',
+      hint: '请先充值，或切换到其他可用通道后重试本轮。',
+      raw,
+      isChannelError: true,
+    };
+  }
+  if (/\b401\b/.test(lower) || lower.includes('unauthorized') || lower.includes('invalid_api_key') || lower.includes('authentication')) {
+    return {
+      title: '鉴权失败（API Key 或登录失效）',
+      hint: '请检查当前通道凭据、重新登录官方账号，或切换备用通道重试。',
+      raw,
+      isChannelError: true,
+    };
+  }
+  if (/\b429\b/.test(lower) || lower.includes('rate limit') || lower.includes('too many requests')) {
+    return {
+      title: '触发接口限流 (429)',
+      hint: '请求过于频繁，请等待额度恢复或切换备用通道重试。',
+      raw,
+      isChannelError: true,
+    };
+  }
+  if (/\b404\b/.test(lower) || lower.includes('model_not_found') || /model\b.*not\s+found/.test(lower)) {
+    return {
+      title: '指定模型不可用 (404)',
+      hint: '当前通道不支持该模型，请在对话中更换模型或切换备用通道。',
+      raw,
+      isChannelError: true,
+    };
+  }
+  if (/\b50[234]\b/.test(lower) || lower.includes('bad gateway') || lower.includes('service unavailable') ||
+      lower.includes('econnreset') || lower.includes('etimedout') || lower.includes('fetch failed') || lower.includes('network')) {
+    return {
+      title: '上游服务或网络波动',
+      hint: '中转站或网络临时抖动，可直接点「重试本轮」或切换备用通道。',
+      raw,
+      isChannelError: true,
+    };
+  }
+  if (/\b403\b/.test(lower) || lower.includes('forbidden')) {
+    return {
+      title: '接口拒绝访问 (403)',
+      hint: '当前账号或中转站无权限访问，请检查额度/权限或切换备用通道。',
+      raw,
+      isChannelError: true,
+    };
+  }
+  if (lower.includes('interrupted') || lower.includes('orphan') || lower.includes('terminated')) {
+    return {
+      title: '执行进程意外中断',
+      hint: '服务重启或外部中断导致本轮未完成，可直接点「重试本轮」续跑。',
+      raw,
+      isChannelError: false,
+    };
+  }
+  return {
+    title: 'Codex 执行失败',
+    hint: '可展开查看原始报错，补充说明后点击「重试本轮」。',
+    raw,
+    isChannelError: false,
+  };
+}
+
 export function formatMissionMetrics(mission?: MissionRecord): string | undefined {
   if (!mission) return undefined;
   let durationMs = 0;
   let totalTokens = 0;
+  let totalInput = 0;
+  let totalCached = 0;
   for (const task of mission.tasks) {
     for (const round of task.rounds) {
       const start = Date.parse(round.codexRun.startedAt);
       const end = round.codexRun.finishedAt ? Date.parse(round.codexRun.finishedAt) : Date.now();
       if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) durationMs += end - start;
       totalTokens += roundTokenTotal(round);
+      const usage = round.codexRun.incrementalTokenUsage ?? round.codexRun.tokenUsage;
+      totalInput += usage?.inputTokens ?? 0;
+      totalCached += usage?.cachedInputTokens ?? 0;
     }
   }
   const seconds = Math.floor(durationMs / 1000);
@@ -151,8 +232,26 @@ export function formatMissionMetrics(mission?: MissionRecord): string | undefine
     ? `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`
     : seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
   const parts = durationMs > 0 ? [`累计耗时 ${duration}`] : [];
-  if (totalTokens > 0) parts.push(`累计消耗 ${formatCompactCount(totalTokens)} tokens`);
+  if (totalTokens > 0) {
+    const cachePct = totalInput > 0 && totalCached > 0 ? Math.min(100, Math.round((totalCached / totalInput) * 100)) : 0;
+    parts.push(
+      cachePct > 0
+        ? `累计消耗 ${formatCompactCount(totalTokens)} tokens（缓存 ${cachePct}%）`
+        : `累计消耗 ${formatCompactCount(totalTokens)} tokens`,
+    );
+  }
   return parts.length ? parts.join(' · ') : undefined;
+}
+
+export function formatMissionBreakdown(mission?: MissionRecord): string | undefined {
+  if (!mission) return undefined;
+  const lines: string[] = [];
+  for (const task of mission.tasks) {
+    const tokens = task.rounds.reduce((sum, round) => sum + roundTokenTotal(round), 0);
+    if (task.rounds.length === 0) continue;
+    lines.push(`#${task.index + 1} ${task.title}: ${task.rounds.length} 轮${tokens > 0 ? ` · ${formatCompactCount(tokens)} tokens` : ''}`);
+  }
+  return lines.length ? lines.join('\n') : undefined;
 }
 
 export function formatLimitResetTime(iso?: string): string | undefined {

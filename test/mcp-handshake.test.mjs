@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -82,8 +82,11 @@ test('MCP stdio server exposes streamlined 3-tool model surface with annotations
     const inspectTool = tools.find((t) => t.name === 'studio_inspect');
     assert.equal(inspectTool.annotations?.readOnlyHint, true);
     assert.equal(inspectTool.annotations?.destructiveHint, false);
+    assert.equal(inspectTool.inputSchema?.properties?.timeoutSeconds?.default, 120);
+    assert.equal(inspectTool.inputSchema?.properties?.timeoutSeconds?.maximum, 150);
 
     const actionTool = tools.find((t) => t.name === 'studio_action');
+    assert.equal(actionTool.inputSchema.properties.failFast.default, false);
     assert.equal(actionTool.annotations?.readOnlyHint, false);
     assert.equal(actionTool.annotations?.destructiveHint, false);
 
@@ -177,7 +180,7 @@ async function studio(t, options = {}) {
   const target = { missionId, taskId: tasks[0].id };
   const action = (args) => call('studio_action', { ...target, ...args });
   const inspect = (args) => call('studio_inspect', { ...target, ...args });
-  return { call, action, inspect, start: start.structuredContent, target, dataDir, workspacePath, hold, release };
+  return { call, action, inspect, start: start.structuredContent, target, store: engine.store, dataDir, workspacePath, hold, release };
 }
 
 test('start_mission returns immediately and only a targeted running dashboard prompts an exact wait', async (t) => {
@@ -248,7 +251,10 @@ test('review waits for the next task and app_delete_mission refreshes the snapsh
   const { action, call, start, dataDir } = await studio(t);
   const first = await action({ action: 'dispatch', instructions: 'FORCE_GOOD' });
   assert.equal(first.structuredContent.nextAction, 'verify');
-  const approve = { action: 'review', verdict: 'approved', summary: 'Accepted', expectedRoundNumber: 1 };
+  const approve = {
+    action: 'review', verdict: 'approved', summary: 'Accepted', expectedRoundNumber: 1,
+    criteriaResults: [{ id: 'AC-1', passed: true }],
+  };
   const next = await action({ ...approve, nextTaskInstructions: 'FORCE_GOOD' });
   const taskId = start.tasks[1].id;
   assert.equal(next.structuredContent.execution.taskId, taskId);
@@ -273,7 +279,10 @@ test('review rejects a stale round and preserves approval when the next dispatch
   const { action, target, dataDir, workspacePath, start } = await studio(t);
   const dispatch = await action({ action: 'dispatch', instructions: 'FORCE_GOOD' });
   assert.equal(dispatch.structuredContent.nextAction, 'verify');
-  const review = { action: 'review', verdict: 'approved', summary: 'Accepted', nextTaskInstructions: 'Next' };
+  const review = {
+    action: 'review', verdict: 'approved', summary: 'Accepted', nextTaskInstructions: 'Next',
+    criteriaResults: [{ id: 'AC-1', passed: true }],
+  };
   const stale = await action({ ...review, expectedRoundNumber: 2 });
   assert.equal(stale.isError, true);
   assert.match(stale.content[0].text, /Stale review/);
@@ -311,4 +320,174 @@ test('review_package uses the plain Codex lastMessage when no structured summary
   assert.equal(codexRun.structuredReport?.summary, undefined);
   assert.equal(codexRun.lastMessage, 'Reviewed calc.mjs without a structured report.');
   assert.ok(result.content[0].text.includes(`## Codex Response\n${codexRun.lastMessage}`));
+});
+
+test('read-only wait preserves the Markdown review and strips only the trailing JSON report', async (t) => {
+  const { action, inspect, store, target } = await studio(t);
+  const dispatched = await action({
+    action: 'dispatch', instructions: 'Review calc.mjs', sandboxMode: 'read-only', profileId: 'relay-compat',
+  });
+  assert.equal(dispatched.structuredContent.execution.finished, true);
+  const { codexRun } = store.getTask(target.missionId, target.taskId).task.rounds[0];
+  assert.ok(codexRun.structuredReport.summary);
+  assert.match(codexRun.lastMessage, /```json[\s\S]*```$/);
+  // Give the mock relay's report a multi-paragraph review with an embedded code example.
+  const body = [
+    '### Findings', 'The sum is off by one.', '```js\nadd(2, 3) // 6\n```',
+    '### Recommendation', 'Return **a + b** directly.',
+  ].join('\n\n');
+  codexRun.lastMessage = body + '\n\n' + codexRun.lastMessage.slice(codexRun.lastMessage.indexOf('```json'));
+  const done = await inspect({ action: 'wait', roundNumber: 1 });
+  assert.equal(done.structuredContent.codexResponse, body);
+  assert.ok(done.content[0].text.endsWith(`## Codex Response\n${body}`));
+});
+
+test('verify runs all commands by default and failFast skips the remaining commands after failure', async (t) => {
+  const { action, workspacePath } = await studio(t);
+  const dispatched = await action({ action: 'dispatch', instructions: 'FORCE_GOOD' });
+  assert.equal(dispatched.structuredContent.nextAction, 'verify');
+  const marker = path.join(workspacePath, 'ran.txt');
+  const commands = [
+    'node -e "process.exit(1)"',
+    'node -e "require(\'fs\').appendFileSync(\'ran.txt\', \'ran\')"',
+    'node --check calc.mjs',
+  ];
+  const all = (await action({ action: 'verify', commands })).structuredContent.verification;
+  assert.deepEqual(all.results.map((result) => result.passed), [false, true, true]);
+  assert.deepEqual(all.skippedCommands, []);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'ran');
+
+  const fast = (await action({ action: 'verify', commands, failFast: true })).structuredContent.verification;
+  assert.deepEqual(fast.results.map((result) => result.command), [commands[0]]);
+  assert.equal(fast.allPassed, false);
+  assert.deepEqual(fast.skippedCommands, commands.slice(1));
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'ran');
+});
+
+test('read-only wait returns Codex Response inline and wait timeout includes progress trajectory and exact reminder', async (t) => {
+  const { action, inspect, call, start, target, hold, release } = await studio(t);
+
+  // Check read-only round returns Codex Response inline without heavy diff scan
+  const ro = await action({ action: 'dispatch', instructions: 'PLAIN_RESPONSE', sandboxMode: 'read-only', waitSeconds: 0 });
+  assert.equal(ro.structuredContent.nextAction, 'wait');
+  const done = await inspect({ action: 'wait', roundNumber: 1, timeoutSeconds: 15 });
+  assert.equal(done.structuredContent.finished, true);
+  assert.equal(done.structuredContent.evidenceSummary.filesChangedCount, 0);
+  assert.equal(done.structuredContent.codexResponse, 'Reviewed calc.mjs without a structured report.');
+  assert.ok(done.content[0].text.includes('## Codex Response\nReviewed calc.mjs without a structured report.'));
+
+  // Failure error inline + retry_round + wait timeout trajectory & exact reminder on Task 2
+  const task2Id = start.tasks[1].id;
+  const start2 = await call('studio_action', {
+    action: 'dispatch',
+    missionId: target.missionId,
+    taskId: task2Id,
+    instructions: 'SIMULATE_FAIL_INITIAL',
+    waitSeconds: 5,
+  });
+  assert.equal(start2.structuredContent.nextAction, 'inspect_failure');
+  assert.match(start2.content[0].text, /Error:.*insufficient balance/i);
+
+  // Retry via app_human_action(retry_round) while held to inspect wait timeout trajectory
+  hold();
+  const retried = await call('app_human_action', {
+    missionId: target.missionId,
+    taskId: task2Id,
+    action: 'retry_round',
+    note: 'FORCE_GOOD',
+  });
+  assert.equal(retried.isError, undefined);
+  assert.equal(retried.structuredContent.roundNumber, 2);
+
+  const timedOut = await inspect({ action: 'wait', taskId: task2Id, roundNumber: 2, timeoutSeconds: 1 });
+  assert.equal(timedOut.structuredContent.finished, false);
+  assert.equal(timedOut.structuredContent.timedOut, true);
+  assert.match(timedOut.content[0].text, /Elapsed:.*\| Idle:.*\| Edits:.*\| Recent:/);
+  assert.ok(
+    timedOut.content[0].text.includes(`missionId: "${target.missionId}", taskId: "${task2Id}", roundNumber: 2`),
+    `Expected exact reminder parameters in: ${timedOut.content[0].text}`,
+  );
+
+  release();
+  const settled = await inspect({ action: 'wait', taskId: task2Id, roundNumber: 2, timeoutSeconds: 15 });
+  assert.equal(settled.structuredContent.finished, true);
+  assert.equal(settled.structuredContent.codexRun.status, 'completed');
+});
+
+test('review_package formats Files Changed This Round and excludes prior unchanged dirty files from diff', async (t) => {
+  const { action, inspect, workspacePath } = await studio(t);
+  execFileSync('git', ['init'], { cwd: workspacePath, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspacePath, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspacePath, stdio: 'ignore' });
+  fs.writeFileSync(path.join(workspacePath, 'prior.txt'), 'line 1\n', 'utf8');
+  execFileSync('git', ['add', 'prior.txt'], { cwd: workspacePath, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: workspacePath, stdio: 'ignore' });
+  fs.writeFileSync(path.join(workspacePath, 'prior.txt'), 'line 1\nprior dirty edit\n', 'utf8');
+
+  const dispatched = await action({
+    action: 'dispatch', instructions: 'FORCE_GOOD', targetFiles: ['src'], waitSeconds: 10,
+  });
+  assert.equal(dispatched.structuredContent.nextAction, 'verify');
+
+  const pkg = await inspect({ action: 'review_package', roundNumber: 1, includeDiff: true });
+  const text = pkg.content[0].text;
+  const { hygieneWarnings } = pkg.structuredContent.round.evidence;
+  assert.deepEqual(hygieneWarnings, ['Out-of-scope edits (advisory): calc.mjs']);
+  assert.ok(text.includes(`## Hygiene Warnings\n- ${hygieneWarnings[0]}`));
+  assert.match(text, /## Files Changed This Round \(1\)/);
+  assert.match(text, /calc\.mjs/);
+  assert.match(text, /Prior uncommitted files unchanged this round: 1/);
+  assert.doesNotMatch(text, /prior dirty edit/);
+});
+
+test('MCP studio_action supports Brain takeover closure and app_human_action supports backup channel retry', async (t) => {
+  const { call, start, target, inspect } = await studio(t);
+  const task1Id = target.taskId;
+  const task2Id = start.tasks[1].id;
+
+  const failed = await call('studio_action', {
+    action: 'dispatch',
+    missionId: target.missionId,
+    taskId: task1Id,
+    instructions: 'SIMULATE_FAIL_INITIAL',
+    waitSeconds: 5,
+  });
+  assert.equal(failed.structuredContent.nextAction, 'inspect_failure');
+
+  const retried = await call('app_human_action', {
+    missionId: target.missionId,
+    taskId: task1Id,
+    action: 'retry_round',
+    profileId: 'official',
+    note: 'FORCE_GOOD',
+  });
+  assert.equal(retried.isError, undefined);
+  assert.equal(retried.structuredContent.switchedChannel, true);
+  assert.equal(retried.structuredContent.profileId, 'official');
+
+  const done = await inspect({ action: 'wait', taskId: task1Id, roundNumber: 2, timeoutSeconds: 15 });
+  assert.equal(done.structuredContent.codexRun.status, 'completed');
+
+  const approved1 = await call('studio_action', {
+    action: 'review',
+    missionId: target.missionId,
+    taskId: task1Id,
+    expectedRoundNumber: 2,
+    verdict: 'approved',
+    summary: 'Passed on backup channel',
+    criteriaResults: [{ id: 'AC-1', passed: true }],
+  });
+  assert.equal(approved1.structuredContent.outcome, 'approved');
+
+  const takeover = await call('studio_action', {
+    action: 'review',
+    missionId: target.missionId,
+    taskId: task2Id,
+    verdict: 'approved',
+    takenOverByBrain: true,
+    summary: 'Brain completed Task 2 directly.',
+  });
+  assert.ok(!takeover.isError);
+  assert.equal(takeover.structuredContent.takenOverByBrain, true);
+  assert.equal(takeover.structuredContent.missionStatus, 'completed');
 });

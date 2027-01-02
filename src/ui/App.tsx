@@ -10,7 +10,7 @@ import { DualAgentHeader } from './components/DualAgentHeader';
 import { HumanControls } from './components/HumanControls';
 import { TaskQueueBar } from './components/TaskQueueBar';
 import { getWorkflowLiveStep, WorkflowStage } from './components/WorkflowStage';
-import { formatMissionMetrics, formatMissionTimestamp, formatReasoningEffort, formatRoundMetrics, resolveProviderDisplayName } from './plainText';
+import { formatMissionBreakdown, formatMissionMetrics, formatMissionTimestamp, formatReasoningEffort, formatRoundMetrics, resolveProviderDisplayName } from './plainText';
 import type { DashboardSnapshot, RoundDetailPayload } from './types';
 import { StageDetailPanel } from './components/StageDetailPanel';
 
@@ -155,7 +155,7 @@ export function App() {
   }, [callTool, selectedId]);
 
   useEffect(() => {
-    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.2.0' }, {});
+    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.3.0' }, {});
     appRef.current = app;
 
     app.ontoolinput = ({ arguments: args }) => {
@@ -211,6 +211,9 @@ export function App() {
     detail.roundNumber === selectedRoundNum ? detail : undefined;
   const selectedRound = roundDetail?.round ?? snapshotRound;
   const metrics = formatRoundMetrics(selectedRound);
+  const missionMetrics = formatMissionMetrics(mission ?? undefined);
+  const totalRounds = mission ? mission.tasks.reduce((sum, task) => sum + task.rounds.length, 0) : 0;
+  const missionBreakdown = formatMissionBreakdown(mission ?? undefined);
   const liveStep = getWorkflowLiveStep(mission ?? undefined, selectedTask);
   const activeSummary = snapshot?.missions.find((item) => item.id === selectedId) ??
     snapshot?.missions.find((item) => item.id === missionId);
@@ -453,8 +456,19 @@ export function App() {
           <FolderSimple size={14} weight="regular" aria-hidden="true" />
           <span>{mission.workspacePath}</span>
         </button>
-        <span className="project-metrics" title={metrics ?? formatMissionMetrics(mission)}>
-          {(metrics ?? formatMissionMetrics(mission))?.split(' · ').map((part, index) => <span key={index}>{part.includes('耗时') ? <Clock size={13} aria-hidden="true" /> : <Coins size={13} aria-hidden="true" />}{part}</span>)}
+        <span
+          className="project-metrics"
+          title={[metrics, missionMetrics, missionBreakdown].filter(Boolean).join('\n')}
+        >
+          {(metrics ?? missionMetrics)?.split(' · ').map((part, index) => (
+            <span key={index}>
+              {part.includes('耗时') ? <Clock size={13} aria-hidden="true" /> : <Coins size={13} aria-hidden="true" />}
+              {part}
+            </span>
+          ))}
+          {metrics && missionMetrics && totalRounds > 1 && (
+            <span className="project-metrics-total">总计 · {missionMetrics}</span>
+          )}
         </span>
       </div>}
 
@@ -501,10 +515,12 @@ export function App() {
           key={`${mission.id}-${activeTask.id}`}
           task={activeTask}
           maxRounds={mission.config.maxRoundsPerTask}
+          profiles={snapshot?.profiles}
+          currentProfileId={activeProfile?.id}
           onStopCodex={stopCodex}
           busy={busy}
           canMessageBrain={canMessageBrain}
-          onAction={(action, note) =>
+          onAction={(action, note, profileId) =>
             runAction(async () => {
               if (action === 'message') {
                 const text = note
@@ -522,9 +538,14 @@ export function App() {
                 ...args,
                 action,
                 extraRounds: action === 'extend_rounds' ? 2 : undefined,
+                profileId: action === 'retry_round' ? profileId : undefined,
               });
               if (action === 'extend_rounds') {
                 await callTool('app_human_action', { ...args, action: 'add_note_rework' });
+              }
+              if (action === 'retry_round') {
+                setSelection(undefined);
+                setInspectedStep(undefined);
               }
             })
           }

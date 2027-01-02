@@ -46,7 +46,8 @@ export const TaskQueueBar: React.FC<Props> = ({
       </div>
       <ol className="task-list">
         {tasks.map((task, index) => {
-          const badge = STATUS_BADGE[task.status];
+          const takenOver = task.status === 'approved' && Boolean(task.rounds.at(-1)?.review?.takenOverByBrain);
+          const badge = takenOver ? { text: '主脑接管', tone: 'success' } : STATUS_BADGE[task.status];
           const selected = task.id === selectedTaskId;
           const approved = task.status === 'approved';
           const stopped = ['blocked_max_rounds', 'failed', 'cancelled'].includes(task.status);

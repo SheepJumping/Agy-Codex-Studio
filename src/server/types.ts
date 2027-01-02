@@ -197,7 +197,7 @@ export interface CodexRunState {
 
 export interface FileChangeStat {
   path: string;
-  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked' | 'unknown';
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked' | 'restored' | 'unknown';
   additions: number;
   deletions: number;
 }
@@ -219,6 +219,9 @@ export interface RoundEvidence {
   gitStatusBefore: string[];
   gitStatusAfter: string[];
   filesChanged: FileChangeStat[];
+  thisRoundFiles?: string[];
+  priorUnchangedCount?: number;
+  hygieneWarnings?: string[];
   diffStat: string;
   diffPatchFile?: string;
   collectedAt?: string;
@@ -246,6 +249,7 @@ export interface ReviewRecord {
   summary: string;
   criteriaResults: CriterionReviewResult[];
   issues: ReviewIssue[];
+  takenOverByBrain?: boolean;
   reviewedAt: string;
 }
 
@@ -253,6 +257,7 @@ export interface RoundRecord {
   roundNumber: number;
   mode: RoundMode;
   promptSent: string;
+  targetFiles?: string[];
   humanNote?: string;
   eventsFile: string;
   codexRun: CodexRunState;
@@ -266,6 +271,8 @@ export interface TaskRecord {
   title: string;
   description: string;
   acceptanceCriteria: AcceptanceCriterion[];
+  executorChecks?: string[];
+  targetFiles?: string[];
   status: TaskStatus;
   codexSessionId?: string;
   currentRound: number;

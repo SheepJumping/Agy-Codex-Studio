@@ -4,7 +4,7 @@ import { CodexRunner } from './codex-runner.js';
 import { runVerificationCommand } from './git-evidence.js';
 import { acquireWorkspaceLock, WorkspaceBusyError } from './workspace-lock.js';
 import { ProfileManager } from './profiles.js';
-import { buildInitialTaskPrompt, buildReworkPrompt } from './prompts.js';
+import { buildInitialTaskPrompt, buildReworkPrompt, executionGuidance } from './prompts.js';
 import { makeId, OrchestratorStore, type PruneMissionOptions } from './store.js';
 import type {
   BrainPhase,
@@ -22,10 +22,44 @@ import type {
   RoundRecord,
   SandboxMode,
   TaskRecord,
+  TimelineEvent,
 } from './types.js';
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function progressSummary(run: RoundRecord['codexRun'], events: TimelineEvent[]) {
+  const now = Date.now();
+  const secondsSince = (ts: string) => Math.max(0, Math.floor((now - Date.parse(ts)) / 1000));
+  const elapsed = secondsSince(run.startedAt);
+  const idle = secondsSince(run.lastActivityAt ?? run.startedAt);
+  const files = new Set<string>();
+  const pending = new Map<string, number>();
+  let commands = 0;
+  const recent = new Map<string, string>();
+  for (const { kind, title, status, meta } of events) {
+    let label: string;
+    if (kind === 'command') {
+      label = title.replace(/^(?:Run|(?:Ran|Failed) \(exit [^)]+\)): /, '').replace(/^(?:npm|pnpm|yarn) (?:run )?/, '');
+      const key = String(meta?.command ?? label);
+      const running = pending.get(key) ?? 0;
+      if (status === 'running') pending.set(key, running + 1);
+      else if (running) pending.set(key, running - 1);
+      if (status === 'running' || !running) commands++;
+    } else if (kind === 'file_edit' && Array.isArray(meta?.changes)) {
+      const paths = meta.changes.map((change) => change.path).filter((file) => typeof file === 'string');
+      for (const file of paths) files.add(file);
+      label = paths.length === 1 ? path.basename(paths[0]) : `edit ${paths.length} files`;
+    } else if (kind === 'error' || kind === 'verification') {
+      label = title;
+    } else continue;
+    label = label.replace(/\s+/g, ' ').trim().slice(0, 48);
+    recent.delete(label);
+    recent.set(label, status ? `${label}(${status})` : label);
+  }
+  const trail = [...recent.values()].slice(-3).join(' -> ') || run.currentActivity.slice(0, 64);
+  return `Elapsed: ${Math.floor(elapsed / 60)}m ${elapsed % 60}s | Idle: ${idle}s | Edits: ${files.size}, Cmds: ${commands} | Recent: ${trail}`;
 }
 
 export interface CreateMissionInput {
@@ -36,6 +70,8 @@ export interface CreateMissionInput {
     title: string;
     description: string;
     acceptanceCriteria: string[];
+    executorChecks?: string[];
+    targetFiles?: string[];
   }>;
   maxRoundsPerTask?: number;
   sandboxMode?: SandboxMode;
@@ -64,6 +100,7 @@ export interface SubmitReviewInput {
   autoDispatchRework?: boolean;
   reworkMode?: 'resume' | 'fresh_retry';
   humanNote?: string;
+  takenOverByBrain?: boolean;
 }
 
 export function dispatchFailure(err: unknown) {
@@ -161,6 +198,8 @@ export class OrchestratorEngine {
       index,
       title: t.title,
       description: t.description,
+      executorChecks: t.executorChecks,
+      targetFiles: t.targetFiles,
       acceptanceCriteria: (t.acceptanceCriteria ?? []).map((text, ci) => ({
         id: `AC-${ci + 1}`,
         text,
@@ -233,11 +272,13 @@ export class OrchestratorEngine {
     model?: string;
     reasoningEffort?: string;
     sandboxMode?: SandboxMode;
+    targetFiles?: string[];
     humanNote?: string;
-  } & ({ instructions: string } | { rework: ReviewRecord })): Promise<{ mission: MissionRecord; task: TaskRecord; round: RoundRecord }> {
+  } & ({ instructions: string } | { rework: ReviewRecord } | { retryPrompt: string })): Promise<{ mission: MissionRecord; task: TaskRecord; round: RoundRecord }> {
     const { mission, task } = this.store.getTask(params.missionId, params.taskId);
 
-    if (task.rounds.length >= mission.config.maxRoundsPerTask && task.status !== 'approved') {
+    const isRetry = 'retryPrompt' in params;
+    if (!isRetry && task.rounds.length >= mission.config.maxRoundsPerTask && task.status !== 'approved') {
       throw new Error(
         `Circuit breaker: Task "${task.title}" already reached maxRoundsPerTask (${mission.config.maxRoundsPerTask}). Ask the user before extending max rounds.`,
       );
@@ -256,26 +297,41 @@ export class OrchestratorEngine {
       mode = params.mode;
     }
 
+    const previous = task.rounds.at(-1);
+    // Explicit dispatch after a deferred review needs the same diagnostics as auto-rework.
+    const request = 'instructions' in params && task.status === 'changes_requested' && previous?.review
+      ? { rework: previous.review, humanNote: params.instructions }
+      : params;
+    const inherited = 'instructions' in request ? undefined : previous;
+    const sandboxMode = params.sandboxMode ?? inherited?.codexRun.sandboxMode ?? mission.config.sandboxMode;
+    const targetFiles = params.targetFiles ?? inherited?.targetFiles ?? task.targetFiles;
+    const options = { sandboxMode, targetFiles };
     const buildPrompt = (fresh: boolean) => {
-      if ('rework' in params) {
-        const priorFiles = task.rounds[task.rounds.length - 1].evidence.filesChanged.map((f) => f.path);
+      if ('retryPrompt' in request) {
+        if (!fresh) return params.humanNote || 'Continue the previous round from where it stopped and complete the task.';
+        return params.humanNote ? `${request.retryPrompt}\n\nAdditional instructions: ${params.humanNote}` : request.retryPrompt;
+      }
+      if ('rework' in request) {
+        const priorFiles = previous?.evidence.filesChanged.map((f) => f.path) ?? [];
         return buildReworkPrompt(
-          mission, task, params.rework, task.rounds.length + 1, params.humanNote, profile.useOutputSchema, fresh, priorFiles,
+          mission, task, request.rework, task.rounds.length + 1, request.humanNote, profile.useOutputSchema, fresh, priorFiles, options,
         );
       }
       return fresh
-        ? buildInitialTaskPrompt(mission, task, params.instructions, profile.useOutputSchema)
-        : params.instructions;
+        ? buildInitialTaskPrompt(mission, task, request.instructions, profile.useOutputSchema, options)
+        : [request.instructions, '', ...executionGuidance(task, sandboxMode === 'read-only', targetFiles)].join('\n');
     };
 
     const round = await this.runner.dispatch({
       missionId: mission.id,
       taskId: task.id,
-      prompt: buildPrompt(mode !== 'resume'),
+      prompt: buildPrompt(mode !== 'resume' || !task.codexSessionId),
       fallbackFreshPrompt: mode === 'resume' ? buildPrompt(true) : undefined,
+      extendRoundLimit: isRetry,
       mode,
       profile,
-      sandboxMode: params.sandboxMode ?? mission.config.sandboxMode,
+      sandboxMode,
+      targetFiles,
       model: params.model,
       reasoningEffort: params.reasoningEffort,
       humanNote: params.humanNote,
@@ -285,13 +341,11 @@ export class OrchestratorEngine {
     return { mission: updated.mission, task: updated.task, round };
   }
 
-  async waitForCodex(missionId: string, taskId: string, timeoutSeconds = 90, roundNumber?: number) {
+  async waitForCodex(missionId: string, taskId: string, timeoutSeconds = 120, roundNumber?: number) {
     const result = await this.runner.waitForCompletion(missionId, taskId, timeoutSeconds, roundNumber);
     const { mission, task } = this.store.getTask(missionId, taskId);
     const round = result.round;
-    const recentEvents = round
-      ? this.store.readTailEvents(round.eventsFile, 25).events
-      : [];
+    const events = round ? this.store.readTailEvents(round.eventsFile, result.finished ? 25 : Infinity).events : [];
 
     return {
       missionId,
@@ -313,7 +367,8 @@ export class OrchestratorEngine {
             diffStat: round.evidence.diffStat,
           }
         : undefined,
-      recentEvents: recentEvents.map((e) => ({
+      progressSummary: round && !result.finished ? progressSummary(round.codexRun, events) : undefined,
+      recentEvents: events.slice(-25).map((e) => ({
         ts: e.ts,
         actor: e.actor,
         kind: e.kind,
@@ -323,7 +378,7 @@ export class OrchestratorEngine {
     };
   }
 
-  async runVerification(missionId: string, taskId: string, commands?: string[]) {
+  async runVerification(missionId: string, taskId: string, commands?: string[], failFast = false) {
     const { mission, task } = this.store.getTask(missionId, taskId);
     if (this.runner.isTaskActive(missionId, taskId)) {
       throw new Error(`Codex is still running for task ${taskId}. Wait for completion before verification.`);
@@ -339,6 +394,7 @@ export class OrchestratorEngine {
         ran: false,
         message: 'No verification commands configured or provided.',
         results: [],
+        skippedCommands: [],
       };
     }
 
@@ -384,12 +440,14 @@ export class OrchestratorEngine {
           status: res.passed ? 'ok' : 'error',
         });
         this.store.saveMission(mission);
+        if (failFast && !res.passed) break;
       }
 
       return {
         ran: true,
         allPassed: results.every((r) => r.passed),
         results,
+        skippedCommands: cmds.slice(results.length),
       };
     } finally {
       workspaceLock.release();
@@ -449,6 +507,9 @@ export class OrchestratorEngine {
         evidence: {
           isGitRepo: targetRound.evidence.isGitRepo,
           filesChanged: targetRound.evidence.filesChanged,
+          thisRoundFiles: targetRound.evidence.thisRoundFiles,
+          priorUnchangedCount: targetRound.evidence.priorUnchangedCount,
+          hygieneWarnings: targetRound.evidence.hygieneWarnings,
           diffStat: targetRound.evidence.diffStat,
           verificationRuns: targetRound.evidence.verificationRuns,
         },
@@ -461,15 +522,65 @@ export class OrchestratorEngine {
 
   async submitReview(input: SubmitReviewInput) {
     const { mission, task } = this.store.getTask(input.missionId, input.taskId);
-    const round = task.rounds[task.rounds.length - 1];
+    const takenOverByBrain = input.takenOverByBrain === true;
+    if (takenOverByBrain && input.verdict !== 'approved') {
+      throw new Error('takenOverByBrain can only be set when verdict is "approved".');
+    }
+    let round = task.rounds[task.rounds.length - 1];
     if (input.expectedRoundNumber !== undefined && input.expectedRoundNumber !== round?.roundNumber) {
       throw new Error(`Stale review: expected round ${input.expectedRoundNumber}, latest is ${round?.roundNumber ?? 'none'}`);
     }
-    if (!round) {
+    if (this.runner.isTaskActive(mission.id, task.id)) {
+      throw new Error(`Codex is still running for task ${task.id}. Wait for completion before reviewing.`);
+    }
+    if (!round && !takenOverByBrain) {
       throw new Error(`Cannot review task ${task.id}: no Codex round exists.`);
     }
-    if (this.runner.isRunning(mission.id, task.id)) {
-      throw new Error(`Codex is still running for task ${task.id}. Wait for completion before reviewing.`);
+    const takeoverSummary = takenOverByBrain && input.criteriaResults === undefined;
+    if (input.verdict === 'approved' && task.acceptanceCriteria.length && !takeoverSummary) {
+      const results = input.criteriaResults ?? [];
+      const provided = new Set(results.map((result) => result.id));
+      const missing = task.acceptanceCriteria.map((c) => c.id).filter((id) => !provided.has(id));
+      const failed = results.filter((result) => result.passed !== true).map((result) => result.id);
+      if (missing.length || failed.length) {
+        const details = [
+          missing.length && `missing: ${missing.join(', ')}`,
+          failed.length && `failed: ${failed.join(', ')}`,
+        ].filter(Boolean).join('; ');
+        throw new Error(`Approval requires criteriaResults with passed: true for every acceptance criterion (${details}).`);
+      }
+    }
+    if (!round) {
+      const now = nowIso();
+      const roundNumber = 1;
+      const eventsFile = this.store.getRoundEventsPath(mission.id, task.index, roundNumber);
+      round = {
+        roundNumber,
+        mode: 'initial',
+        promptSent: 'Completed directly by Antigravity (Brain takeover).',
+        eventsFile,
+        codexRun: {
+          status: 'completed',
+          sandboxMode: mission.config.sandboxMode,
+          startedAt: now,
+          lastActivityAt: now,
+          finishedAt: now,
+          exitCode: 0,
+          currentActivity: 'Completed by Brain takeover',
+          lastMessage: input.summary,
+        },
+        evidence: {
+          isGitRepo: false,
+          gitStatusBefore: [],
+          gitStatusAfter: [],
+          filesChanged: [],
+          diffStat: 'Completed directly by Brain takeover.',
+          collectedAt: now,
+          verificationRuns: [],
+        },
+      };
+      task.rounds.push(round);
+      task.currentRound = roundNumber;
     }
 
     const normalizedIssues: ReviewIssue[] = (input.issues ?? []).map((iss, idx) => ({
@@ -488,6 +599,7 @@ export class OrchestratorEngine {
         : task.acceptanceCriteria.map((c) => ({
             id: c.id,
             passed: input.verdict === 'approved',
+            ...(takeoverSummary ? { note: 'Brain takeover: approved based on the review summary.' } : {}),
           }));
 
     const review: ReviewRecord = {
@@ -495,6 +607,7 @@ export class OrchestratorEngine {
       summary: input.summary,
       criteriaResults,
       issues: normalizedIssues,
+      ...(takenOverByBrain ? { takenOverByBrain: true } : {}),
       reviewedAt: nowIso(),
     };
 
@@ -513,10 +626,12 @@ export class OrchestratorEngine {
       ts: nowIso(),
       actor: 'brain',
       kind: 'review',
-      title: `Brain Review: ${input.verdict.toUpperCase()} (${normalizedIssues.length} issue(s))`,
+      title: takenOverByBrain
+        ? `Brain Takeover: APPROVED (${task.title})`
+        : `Brain Review: ${input.verdict.toUpperCase()} (${normalizedIssues.length} issue(s))`,
       detail: input.summary,
       status: input.verdict === 'approved' ? 'ok' : input.verdict === 'escalate_to_human' ? 'error' : 'warn',
-      meta: { verdict: input.verdict, issueCount: normalizedIssues.length },
+      meta: { verdict: input.verdict, issueCount: normalizedIssues.length, ...(takenOverByBrain ? { takenOverByBrain: true } : {}) },
     });
 
     if (input.verdict === 'approved') {
@@ -529,14 +644,18 @@ export class OrchestratorEngine {
         mission.status = 'planning';
         mission.brainState = {
           phase: 'dispatching',
-          message: `Approved "${task.title}". Ready to dispatch next subtask: "${nextTask.title}".`,
+          message: takenOverByBrain
+            ? `Brain took over and completed "${task.title}". Ready for next subtask: "${nextTask.title}".`
+            : `Approved "${task.title}". Ready to dispatch next subtask: "${nextTask.title}".`,
           updatedAt: nowIso(),
         };
       } else {
         mission.status = 'completed';
         mission.brainState = {
           phase: 'done',
-          message: `All ${mission.tasks.length} subtask(s) approved. Mission completed!`,
+          message: takenOverByBrain
+            ? `All ${mission.tasks.length} subtask(s) completed (including Brain takeover). Mission completed!`
+            : `All ${mission.tasks.length} subtask(s) approved. Mission completed!`,
           updatedAt: nowIso(),
         };
       }
@@ -545,6 +664,7 @@ export class OrchestratorEngine {
       return {
         outcome: 'approved',
         reviewCommitted: true,
+        takenOverByBrain,
         missionStatus: mission.status,
         nextTask: nextTask ? { id: nextTask.id, index: nextTask.index, title: nextTask.title } : null,
         circuitBreakerTriggered: false,
@@ -666,15 +786,16 @@ export class OrchestratorEngine {
   async handleHumanAction(params: {
     missionId: string;
     taskId: string;
-    action: 'extend_rounds' | 'force_approve' | 'add_note_rework';
+    action: 'extend_rounds' | 'force_approve' | 'add_note_rework' | 'retry_round';
     note?: string;
     extraRounds?: number;
+    profileId?: string;
   }) {
     const { mission, task } = this.store.getTask(params.missionId, params.taskId);
     const latestRound = task.rounds[task.rounds.length - 1];
 
     const taskIsActive = this.runner.isTaskActive(mission.id, task.id);
-    if (taskIsActive && (params.action === 'add_note_rework' || params.action === 'force_approve')) {
+    if (taskIsActive && params.action !== 'extend_rounds') {
       throw new Error('Codex is still running or collecting evidence. Wait for completion before this manual action.');
     }
 
@@ -745,8 +866,31 @@ export class OrchestratorEngine {
       return { ok: true, missionStatus: mission.status };
     }
 
-    if (this.runner.isTaskActive(mission.id, task.id)) {
-      throw new Error('Codex is currently running. Stop it first before requesting manual rework.');
+    if (params.action === 'retry_round') {
+      if (!latestRound || task.status === 'approved' || (task.status !== 'failed' && task.status !== 'cancelled' &&
+          !['failed', 'cancelled', 'interrupted'].includes(latestRound.codexRun.status))) {
+        throw new Error('Only failed, cancelled or interrupted rounds can be retried.');
+      }
+      const requestedProfileId = params.profileId?.trim();
+      if (requestedProfileId && !this.profiles.list().profiles.some((p) => p.id === requestedProfileId)) {
+        throw new Error(`Profile not found: ${requestedProfileId}`);
+      }
+      const previousProfileId = latestRound.codexRun.profileId ?? mission.config.profileId;
+      const switchedChannel = Boolean(requestedProfileId && requestedProfileId !== previousProfileId);
+      const { mission: updatedMission, round } = await this.dispatchCodex({
+        missionId: mission.id,
+        taskId: task.id,
+        mode: switchedChannel ? 'fresh_retry' : (task.codexSessionId ? 'auto' : 'fresh_retry'),
+        profileId: requestedProfileId || latestRound.codexRun.profileId,
+        sandboxMode: latestRound.codexRun.sandboxMode,
+        retryPrompt: latestRound.promptSent,
+        humanNote: params.note?.trim(),
+      });
+      if (switchedChannel && requestedProfileId && updatedMission.config.profileId !== requestedProfileId) {
+        updatedMission.config.profileId = requestedProfileId;
+        this.store.saveMission(updatedMission);
+      }
+      return { ok: true, roundNumber: round.roundNumber, profileId: round.codexRun.profileId, switchedChannel };
     }
     if (task.rounds.length >= mission.config.maxRoundsPerTask) {
       mission.config.maxRoundsPerTask = task.rounds.length + 1;
@@ -758,44 +902,10 @@ export class OrchestratorEngine {
       issues: [],
       reviewedAt: nowIso(),
     };
-    const profile = this.profiles.resolveProfile(mission.config.profileId);
-    const nextRoundNum = task.rounds.length + 1;
-    const priorFiles = latestRound?.evidence.filesChanged.map((f) => f.path) ?? [];
-    const mode: RoundMode =
-      profile.reworkStrategy === 'always_fresh'
-        ? 'fresh_retry'
-        : task.codexSessionId
-          ? 'resume'
-          : 'initial';
-    const prompt = buildReworkPrompt(
-      mission,
-      task,
-      baseReview,
-      nextRoundNum,
-      params.note,
-      profile.useOutputSchema,
-      mode !== 'resume',
-      priorFiles,
-    );
-    const fallbackFreshPrompt = buildReworkPrompt(
-      mission,
-      task,
-      baseReview,
-      nextRoundNum,
-      params.note,
-      profile.useOutputSchema,
-      true,
-      priorFiles,
-    );
-    const newRound = await this.runner.dispatch({
+    const { round: newRound } = await this.dispatchCodex({
       missionId: mission.id,
       taskId: task.id,
-      prompt,
-      fallbackFreshPrompt,
-      mode,
-      profile,
-      sandboxMode: mission.config.sandboxMode,
-      model: mission.config.model,
+      rework: baseReview,
       humanNote: params.note,
     });
     return { ok: true, roundNumber: newRound.roundNumber };

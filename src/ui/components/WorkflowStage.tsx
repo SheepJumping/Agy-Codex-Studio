@@ -22,9 +22,16 @@ function describeScene(mission?: MissionRecord, task?: TaskRecord): Scene {
   if (!mission) return { step: 0, progress: '待命', caption: '工坊就绪，等待第一份任务' };
 
   const phase = mission.brainState.phase;
-  const run = task?.rounds.at(-1)?.codexRun;
+  const latestRound = task?.rounds.at(-1);
+  const run = latestRound?.codexRun;
   if (mission.status === 'completed' || task?.status === 'approved') {
-    return { step: 6, tone: 'success', progress: '已验收通过', caption: '主脑验收通过，任务箱已盖章交付' };
+    const takenOver = Boolean(latestRound?.review?.takenOverByBrain);
+    return {
+      step: 6,
+      tone: 'success',
+      progress: takenOver ? '主脑接管通过' : '已验收通过',
+      caption: takenOver ? '主脑已接管完成并通过验收，任务箱已交付' : '主脑验收通过，任务箱已盖章交付',
+    };
   }
 
   // A failed run can still be "reviewing", and rework can already be "dispatching".

@@ -97,7 +97,16 @@ export function cleanCommandDisplay(raw: string): string {
   return command;
 }
 
-export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
+function displayEditPath(file: string, workspacePath?: string): string {
+  if (!workspacePath) return file;
+  const paths = /^[a-z]:[\\/]|^\\\\/i.test(workspacePath) ? path.win32 : path.posix;
+  if (!paths.isAbsolute(file)) return file.replaceAll('\\', '/');
+  const relative = paths.relative(workspacePath, file);
+  if (paths.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${paths.sep}`)) return file;
+  return relative.replaceAll('\\', '/');
+}
+
+export function parseCodexJsonLine(rawLine: string, workspacePath?: string): ParsedCodexEvent | null {
   const trimmed = rawLine.trim();
   if (!trimmed) return null;
 
@@ -284,7 +293,8 @@ export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
 
     if (itemType === 'file_change' || itemType === 'apply_patch') {
       const changes = Array.isArray(item.changes)
-        ? (item.changes as Array<Record<string, unknown>>)
+        ? (item.changes as Array<Record<string, unknown>>).map((change) =>
+            typeof change.path === 'string' ? { ...change, path: displayEditPath(change.path, workspacePath) } : change)
         : [];
       const paths = changes
         .map((c) => `${typeof c.kind === 'string' ? c.kind : 'edit'} ${typeof c.path === 'string' ? c.path : ''}`.trim())
@@ -292,7 +302,7 @@ export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
       const summary = paths.length > 0 ? paths.join(', ') : 'workspace files';
       if (type === 'item.completed' || type === 'item.started') {
         return {
-          currentActivity: `Editing: ${shortOneLine(summary, 65)}`,
+          currentActivity: `Editing: ${paths.length === 1 ? summary : shortOneLine(summary, 65)}`,
           timelineEvent: {
             id: makeId('evt'),
             ts: nowIso(),
@@ -562,6 +572,8 @@ export interface DispatchOptions {
   taskId: string;
   prompt: string;
   fallbackFreshPrompt?: string;
+  extendRoundLimit?: boolean;
+  targetFiles?: string[];
   mode: RoundMode;
   sandboxMode: SandboxMode;
   profile: CodexConnectionProfile;
@@ -793,6 +805,7 @@ export class CodexRunner {
       roundNumber,
       mode: effectiveMode,
       promptSent: opts.prompt,
+      targetFiles: opts.targetFiles ?? task.targetFiles,
       humanNote: opts.humanNote,
       eventsFile,
       codexRun: {
@@ -821,6 +834,10 @@ export class CodexRunner {
       },
     };
 
+    // Only consume a retry extension once the workspace is reserved and the round is ready.
+    if (opts.extendRoundLimit && roundNumber > mission.config.maxRoundsPerTask) {
+      mission.config.maxRoundsPerTask = roundNumber;
+    }
     task.rounds.push(round);
     task.currentRound = roundNumber;
     task.status = 'codex_running';
@@ -993,7 +1010,7 @@ export class CodexRunner {
     this.subagentTrackers.set(key, tracker);
 
     const handleParsedLine = (line: string) => {
-      const parsed = parseCodexJsonLine(line);
+      const parsed = parseCodexJsonLine(line, mission.workspacePath);
       if (!parsed) return;
       if (parsed.sessionId) {
         task.codexSessionId = parsed.sessionId;
@@ -1192,6 +1209,7 @@ export class CodexRunner {
           baseline,
           diffPatchFile,
           (file, content) => this.store.writeDiffPatch(file, content),
+          { readOnly: round.codexRun.sandboxMode === 'read-only', targetFiles: round.targetFiles },
         );
         round.evidence = evidence;
         this.store.appendEvent(eventsFile, {
@@ -1327,7 +1345,7 @@ export class CodexRunner {
   async waitForCompletion(
     missionId: string,
     taskId: string,
-    timeoutSeconds = 90,
+    timeoutSeconds = 120,
     roundNumber?: number,
   ): Promise<{ finished: boolean; timedOut: boolean; notDispatched?: boolean; round: RoundRecord | undefined }> {
     const { task } = this.store.getTask(missionId, taskId);
@@ -1356,7 +1374,7 @@ export class CodexRunner {
           timedOut: true,
           round: latestTask.rounds.find((round) => round.roundNumber === targetRound.roundNumber),
         });
-      }, Math.max(1, timeoutSeconds) * 1000);
+      }, Math.min(150, Math.max(1, timeoutSeconds)) * 1000);
 
       const cleanup = () => {
         clearTimeout(timer);

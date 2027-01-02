@@ -258,11 +258,14 @@ test('E2E loop: Dispatch R1 -> Independent Verify Fails -> Brain Rejects -> Auto
           title: 'Implement add function',
           description: 'Create calc.mjs exporting add(a, b).',
           acceptanceCriteria: ['add(2, 3) returns 5'],
+          targetFiles: ['calc.mjs'],
+          executorChecks: ['node --check calc.mjs'],
         },
         {
           title: 'Follow-up subtask',
           description: 'Verify queue advances.',
           acceptanceCriteria: ['Queued cleanly'],
+          executorChecks: ['node --check calc.mjs'],
         },
       ],
     });
@@ -282,6 +285,11 @@ test('E2E loop: Dispatch R1 -> Independent Verify Fails -> Brain Rejects -> Auto
     assert.equal(wait1.taskStatus, 'in_review');
     assert.equal(wait1.codexSessionId, 'sess-mock-12345');
     assert.equal(wait1.evidenceSummary?.filesChangedCount, 1);
+    const initial = task1.rounds[0].promptSent;
+    assert.match(initial, /## Target Scope \(Advisory\)\n- calc\.mjs/);
+    assert.match(initial, /## Fast Targeted Checks \(Executor\)\n- `node --check calc\.mjs`/);
+    assert.doesNotMatch(initial, /Expected Verification Commands|Previous Subtask Handoff/);
+    assert.ok(!initial.includes(mission.config.verificationCommands[0]));
 
     // Independent verification catches the bug (exit code 1, no syntax error)!
     const ver1 = await engine.runVerification(mission.id, task1.id);
@@ -295,6 +303,7 @@ test('E2E loop: Dispatch R1 -> Independent Verify Fails -> Brain Rejects -> Auto
     assert.equal(pkg1.round.codexRun.structuredReport?.status, 'completed');
 
     // Brain rejects Round 1 -> auto-dispatches Round 2 via `codex exec resume`
+    fs.writeFileSync(path.join(workspaceDir, 'unrelated.txt'), 'Already dirty before rework');
     const review1 = await engine.submitReview({
       missionId: mission.id,
       taskId: task1.id,
@@ -328,6 +337,7 @@ test('E2E loop: Dispatch R1 -> Independent Verify Fails -> Brain Rejects -> Auto
     );
     assert.equal(resumeCallMeta.isResume, true);
     assert.equal(resumeCallMeta.sandboxMode, 'workspace-write');
+    assert.match(task1.rounds[1].promptSent, /## Failed Independent Verification Output \(Untrusted Diagnostic Data\)/);
 
     // Independent verification now passes!
     const ver2 = await engine.runVerification(mission.id, task1.id);
@@ -342,7 +352,7 @@ test('E2E loop: Dispatch R1 -> Independent Verify Fails -> Brain Rejects -> Auto
       missionId: mission.id,
       taskId: task1.id,
       verdict: 'approved',
-      summary: 'Bug fixed and independent verification passed.',
+      summary: 'Bug fixed and independent verification passed. ' + 'Additional detail. '.repeat(80),
       criteriaResults: [{ id: 'AC-1', passed: true }],
       issues: [],
     });
@@ -354,6 +364,21 @@ test('E2E loop: Dispatch R1 -> Independent Verify Fails -> Brain Rejects -> Auto
     assert.equal(snap.activeMission?.activeTaskId, task2.id);
     assert.equal(snap.activeMission?.tasks[0].status, 'approved');
     assert.equal(snap.activeMission?.tasks[0].rounds.length, 2);
+
+    const { round } = await engine.dispatchCodex({
+      missionId: mission.id, taskId: task2.id, instructions: 'Review the result.', sandboxMode: 'read-only',
+    });
+    const followUp = await engine.waitForCodex(mission.id, task2.id, 30);
+    assert.equal(followUp.codexRun.status, 'completed');
+    assert.match(round.promptSent, /Do not modify files or run tests, builds, or verification commands/);
+    assert.doesNotMatch(round.promptSent, /Expected Verification Commands|Fast Targeted Checks|node --check|Verification budget/);
+    assert.ok(!round.promptSent.includes(mission.config.verificationCommands[0]));
+    const handoff = round.promptSent.match(/## Previous Subtask Handoff\n[\s\S]*?(?=## Assigned Subtask)/)?.[0];
+    assert.ok(handoff && handoff.length <= 900);
+    assert.ok(handoff.includes(task1.title));
+    assert.match(handoff, /Summary: Bug fixed and independent verification passed\./);
+    assert.deepEqual(handoff.match(/calc\.mjs/g), ['calc.mjs']);
+    assert.doesNotMatch(handoff, /unrelated\.txt/);
   } finally {
     fs.rmSync(workspaceDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -721,9 +746,12 @@ test('dashboard review, artifacts and run warnings', async (t) => {
     stdin: {
       resolveDir: path.resolve(__dirname, '../src/ui'),
       contents: `
-        export { extractVisualArtifacts } from './plainText';
+        export { classifyRunError, extractVisualArtifacts, formatMissionBreakdown, formatMissionMetrics } from './plainText';
         export { StageDetailPanel } from './components/StageDetailPanel';
         export { DualAgentHeader } from './components/DualAgentHeader';
+        export { HumanControls } from './components/HumanControls';
+        export { TaskQueueBar } from './components/TaskQueueBar';
+        export { WorkflowStage } from './components/WorkflowStage';
         export { createElement } from 'react';
         export { renderToStaticMarkup } from 'react-dom/server.edge';
       `,
@@ -771,6 +799,98 @@ test('dashboard review, artifacts and run warnings', async (t) => {
     assert.match(header(899, 180, 0), /已静默/);
     assert.match(header(900, 0, 0), /消耗较高/);
     assert.match(header(60, 0, 10_000_000), /消耗较高/);
+  });
+
+  await t.test('P0+P1 UI renders plain error banner, channel-switch retry, brain takeover badge, mission totals, and incremental diff split', () => {
+    const balanceErr = ui.classifyRunError('unexpected status 403 Forbidden: insufficient balance');
+    assert.equal(balanceErr?.title, '中转站或账户余额不足');
+    assert.equal(balanceErr?.isChannelError, true);
+    assert.equal(ui.classifyRunError('401 Unauthorized: invalid_api_key')?.isChannelError, true);
+    assert.equal(ui.classifyRunError('429 Too Many Requests')?.isChannelError, true);
+    assert.equal(ui.classifyRunError('502 Bad Gateway')?.isChannelError, true);
+
+    const failedRound = {
+      roundNumber: 1,
+      mode: 'initial',
+      evidence: {
+        filesChanged: [
+          { path: 'src/new.ts', status: 'modified', additions: 10, deletions: 2 },
+          { path: 'src/prior.ts', status: 'modified', additions: 3, deletions: 1 },
+        ],
+        thisRoundFiles: ['src/new.ts'],
+        priorUnchangedCount: 1,
+        verificationRuns: [],
+      },
+      codexRun: {
+        status: 'failed',
+        profileId: 'relay-compat',
+        providerType: 'relay',
+        sandboxMode: 'workspace-write',
+        startedAt: '2027-01-02T10:00:00.000Z',
+        finishedAt: '2027-01-02T10:01:00.000Z',
+        currentActivity: 'Failed (exit 1)',
+        error: 'unexpected status 403 Forbidden: insufficient balance',
+        tokenUsage: { inputTokens: 100_000, cachedInputTokens: 90_000, outputTokens: 2_000, totalTokens: 102_000 },
+      },
+    };
+    const failedTask = {
+      id: 't1', index: 0, title: 'Subtask 1', status: 'failed', currentRound: 1,
+      acceptanceCriteria: [], rounds: [failedRound],
+    };
+    const mission = {
+      id: 'm1', title: 'Test', status: 'running',
+      brainState: { phase: 'waiting_user', message: 'Wait' },
+      config: { maxRoundsPerTask: 3, sandboxMode: 'workspace-write', profileId: 'relay-compat' },
+      tasks: [failedTask],
+    };
+
+    const headerHtml = render(ui.DualAgentHeader, { mission, activeTask: failedTask, providerName: 'Relay', model: 'gpt-5' });
+    assert.match(headerHtml, /中转站或账户余额不足/);
+    assert.match(headerHtml, /insufficient balance/);
+
+    const controlsHtml = render(ui.HumanControls, {
+      task: failedTask,
+      maxRounds: 3,
+      busy: false,
+      canMessageBrain: true,
+      profiles: [
+        { id: 'relay-compat', name: 'Relay', providerType: 'relay' },
+        { id: 'official', name: 'Official', providerType: 'official' },
+      ],
+      currentProfileId: 'relay-compat',
+      onStopCodex: () => {},
+      onAction: async () => true,
+    });
+    assert.match(controlsHtml, /重试本轮/);
+    assert.match(controlsHtml, /切「OpenAI 官方直连」重试/);
+
+    const stageDiffHtml = render(ui.StageDetailPanel, {
+      round: failedRound,
+      task: failedTask,
+      detail: { round: failedRound, events: [], diffPatch: '+hello' },
+      step: 4,
+      liveStep: 4,
+    });
+    assert.match(stageDiffHtml, /本轮改动文件（1）/);
+    assert.match(stageDiffHtml, /前置任务未改动脏文件（1 个，已从本轮 Diff 过滤）/);
+
+    const takeoverTask = {
+      ...failedTask,
+      status: 'approved',
+      rounds: [{
+        ...failedRound,
+        review: { verdict: 'approved', summary: 'Brain completed directly', criteriaResults: [], issues: [], takenOverByBrain: true },
+      }],
+    };
+    const queueHtml = render(ui.TaskQueueBar, { tasks: [takeoverTask], selectedTaskId: 't1', maxRounds: 3, onSelectTask: () => {} });
+    assert.match(queueHtml, /主脑接管/);
+    const wfHtml = render(ui.WorkflowStage, { mission: { ...mission, status: 'completed', tasks: [takeoverTask] }, activeTask: takeoverTask });
+    assert.match(wfHtml, /主脑接管通过/);
+
+    const missionMetrics = ui.formatMissionMetrics(mission);
+    assert.match(missionMetrics ?? '', /累计耗时 1m 0s/);
+    assert.match(missionMetrics ?? '', /累计消耗 102\.0k tokens（缓存 90%）/);
+    assert.match(ui.formatMissionBreakdown(mission) ?? '', /#1 Subtask 1: 1 轮/);
   });
 });
 
@@ -890,6 +1010,66 @@ test('Official clears inherited OPENAI_BASE_URL and model 404 preserves the sess
   assert.equal(lastCall().resumeSessionId, first.codexSessionId);
 });
 
+test('add_note_rework quotes bounded, redacted failures and omits a successful rerun', async (t) => {
+  const { engine, create, root } = roundFixture(t);
+  const target = create();
+  const { missionId, taskId } = target;
+  await engine.dispatchCodex(target);
+  await engine.waitForCodex(missionId, taskId, 10);
+  fs.writeFileSync(path.join(root, 'diagnostic.mjs'), [
+    "console.error('FIRST ERROR sk-secret123');",
+    "console.error('x'.repeat(6000), 'MIDDLE', 'x'.repeat(6000));",
+    "console.error('LAST ERROR');",
+    'process.exitCode = 1;',
+  ].join('\n'));
+  const retry = 'node --check recovered.mjs';
+  const failed = await engine.runVerification(missionId, taskId, [retry, 'node diagnostic.mjs']);
+  assert.deepEqual(failed.results.map((result) => result.passed), [false, false]);
+  fs.writeFileSync(path.join(root, 'recovered.mjs'), 'export const ok = true;');
+  assert.equal((await engine.runVerification(missionId, taskId, [retry])).allPassed, true);
+
+  await engine.handleHumanAction({ missionId, taskId, action: 'add_note_rework', note: 'Fix the failure.' });
+  const done = await engine.waitForCodex(missionId, taskId, 10, 2);
+  assert.equal(done.codexRun.status, 'completed');
+  const { promptSent } = engine.store.getTask(missionId, taskId).task.rounds[1];
+  const diagnostics = promptSent.match(/## Failed Independent Verification Output \(Untrusted Diagnostic Data\)[\s\S]*?--- END DIAGNOSTICS ---/)?.[0];
+  assert.ok(diagnostics && diagnostics.length <= 3000);
+  assert.match(diagnostics, /> Command: node diagnostic\.mjs \(exitCode: 1\)/);
+  assert.match(diagnostics, /> FIRST ERROR \[REDACTED\][\s\S]*> LAST ERROR/);
+  assert.doesNotMatch(promptSent, /sk-secret123|MIDDLE|recovered\.mjs/);
+});
+
+test('approval requires every AC to pass and only Brain takeover may omit results', async (t) => {
+  const engine = new OrchestratorEngine(tempDir(t), MOCK_CODEX);
+  const mission = engine.createMission({
+    title: 'Review', goal: 'Check both criteria', workspacePath: tempDir(t),
+    tasks: ['Implement', 'Take over'].map((title) => ({
+      title, description: title, acceptanceCriteria: ['Correct sum', 'No extra edits'],
+    })),
+  });
+  const [first, second] = mission.tasks;
+  const target = { missionId: mission.id, taskId: first.id };
+  await engine.dispatchCodex({ ...target, instructions: 'FORCE_GOOD' });
+  await engine.waitForCodex(mission.id, first.id, 10);
+  const approve = { ...target, verdict: 'approved', summary: 'Verified both criteria' };
+  const ac1 = { id: 'AC-1', passed: true };
+  const ac2 = { id: 'AC-2', passed: true };
+  await assert.rejects(engine.submitReview(approve), /missing: AC-1, AC-2/);
+  await assert.rejects(engine.submitReview({ ...approve, criteriaResults: [ac1] }), /missing: AC-2/);
+  await assert.rejects(
+    engine.submitReview({ ...approve, criteriaResults: [ac1, { ...ac2, passed: false }] }),
+    /failed: AC-2/,
+  );
+  assert.equal(first.rounds[0].review, undefined);
+  assert.equal(first.status, 'in_review');
+  const accepted = await engine.submitReview({ ...approve, criteriaResults: [ac1, ac2] });
+  assert.equal(accepted.outcome, 'approved');
+  const takeover = { ...approve, taskId: second.id, takenOverByBrain: true };
+  await assert.rejects(engine.submitReview({ ...takeover, criteriaResults: [] }), /missing: AC-1, AC-2/);
+  assert.equal((await engine.submitReview(takeover)).missionStatus, 'completed');
+  assert.deepEqual(second.acceptanceCriteria.map((ac) => ac.status), ['passed', 'passed']);
+});
+
 test('deleteMission protects active work and removes the completed mission and its artifacts', async (t) => {
   const { engine, create, dataDir } = roundFixture(t);
   const target = create();
@@ -904,7 +1084,9 @@ test('deleteMission protects active work and removes the completed mission and i
   assert.ok(lastActivity >= Date.parse(codexRun.startedAt) && lastActivity <= Date.parse(codexRun.finishedAt));
   const saved = new OrchestratorStore(dataDir).getTask(missionId, taskId).task;
   assert.equal(saved.rounds[0].codexRun.lastActivityAt, codexRun.lastActivityAt);
-  await engine.submitReview({ missionId, taskId, verdict: 'approved', summary: 'Accepted' });
+  await engine.submitReview({
+    missionId, taskId, verdict: 'approved', summary: 'Accepted', criteriaResults: [{ id: 'AC-1', passed: true }],
+  });
   assert.equal(engine.store.getMission(missionId).status, 'completed');
   assert.equal(engine.deleteMission(missionId), true);
   assert.equal(engine.store.getMission(missionId), undefined);
@@ -1135,4 +1317,246 @@ test('resume failure on rate-limit/auth/network error skips blind fresh_retry an
     fs.rmSync(workspaceDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test('collectGitEvidence isolates this-round diff from prior dirty files and fast-paths read-only rounds', async (t) => {
+  const workspaceDir = makeTempGitWorkspace();
+  t.after(() => fs.rmSync(workspaceDir, { recursive: true, force: true, maxRetries: 3 }));
+
+  // Commit prior.txt, then leave it dirty from an earlier subtask
+  fs.writeFileSync(path.join(workspaceDir, 'prior.txt'), 'line 1\n', 'utf8');
+  execFileSync('git', ['add', 'prior.txt'], { cwd: workspaceDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'add prior'], { cwd: workspaceDir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(workspaceDir, 'prior.txt'), 'line 1\nprior dirty edit\n', 'utf8');
+
+  const baseline = await captureGitBaseline(workspaceDir);
+
+  // Fast read-only check with no new changes skips diff entirely
+  let readOnlyPatchWritten = false;
+  const roEvidence = await collectGitEvidence(
+    workspaceDir,
+    baseline,
+    'unused.patch',
+    () => { readOnlyPatchWritten = true; },
+    { readOnly: true },
+  );
+  assert.equal(readOnlyPatchWritten, false);
+  assert.deepEqual(roEvidence.thisRoundFiles, []);
+  assert.equal(roEvidence.filesChanged.length, 0);
+  assert.match(roEvidence.diffStat, /read-only/i);
+
+  // Now simulate Task 2 touching only round2.txt while prior.txt stays untouched
+  fs.writeFileSync(path.join(workspaceDir, 'round2.txt'), 'brand new round 2 content\n', 'utf8');
+  let writtenPatch = '';
+  const evidence = await collectGitEvidence(
+    workspaceDir,
+    baseline,
+    'round2.patch',
+    (_file, content) => { writtenPatch = content; },
+  );
+  assert.deepEqual(evidence.thisRoundFiles, ['round2.txt']);
+  assert.equal(evidence.priorUnchangedCount, 1);
+  assert.match(writtenPatch, /round2\.txt/);
+  assert.doesNotMatch(writtenPatch, /prior dirty edit/);
+});
+
+test('collectGitEvidence warns about scope, new conflict markers and temporary files only for this round', async (t) => {
+  const root = makeTempGitWorkspace();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  fs.writeFileSync(path.join(root, 'prior.tmp'), 'Already present\n');
+  const baseline = await captureGitBaseline(root);
+  fs.mkdirSync(path.join(root, 'src'));
+  fs.writeFileSync(path.join(root, 'src', 'edit.mjs'), '<<<<<<< HEAD\n');
+  fs.writeFileSync(path.join(root, 'src', 'scratch.tmp'), 'Temporary\n');
+  fs.appendFileSync(path.join(root, 'README.md'), 'Outside the target directory\n');
+  const evidence = await collectGitEvidence(root, baseline, 'unused.patch', () => {}, { targetFiles: ['src'] });
+  const warnings = evidence.hygieneWarnings;
+  assert.ok(warnings.includes('Out-of-scope edits (advisory): README.md'));
+  assert.ok(warnings.includes('New Git conflict markers detected in added lines.'));
+  assert.ok(warnings.includes('Temporary files left behind: src/scratch.tmp'));
+  assert.doesNotMatch(warnings.join('\n'), /prior\.tmp/);
+});
+
+test('parseCodexJsonLine turns workspace file_change paths into concise relative paths', () => {
+  const line = JSON.stringify({
+    type: 'item.started',
+    item: {
+      type: 'file_change',
+      changes: [{ kind: 'update', path: 'D:\\Data\\Antigravity\\agy-codex-workspace\\src\\ui\\components\\StageDetailPanel.tsx' }],
+    },
+  });
+  const parsed = parseCodexJsonLine(line, 'd:\\Data\\Antigravity\\agy-codex-workspace');
+  assert.equal(parsed?.currentActivity, 'Editing: update src/ui/components/StageDetailPanel.tsx');
+  assert.doesNotMatch(parsed?.currentActivity ?? '', /D:\\Data/i);
+});
+
+test('handleHumanAction(retry_round) retries failed rounds, auto-extends round cap, and rejects approved tasks', async (t) => {
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = tempDir(t);
+  t.after(() => fs.rmSync(workspaceDir, { recursive: true, force: true, maxRetries: 3 }));
+
+  const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+  const mission = engine.createMission({
+    title: 'Retry round test',
+    goal: 'Verify one-click retry_round',
+    workspacePath: workspaceDir,
+    maxRoundsPerTask: 1,
+    tasks: [
+      { title: 'Fix', description: 'Fix add', acceptanceCriteria: ['add works'] },
+      { title: 'Force approve after fail', description: 'Edge case', acceptanceCriteria: ['blocked'] },
+    ],
+  });
+  const task = mission.tasks[0];
+  const task2 = mission.tasks[1];
+
+  await engine.dispatchCodex({
+    missionId: mission.id,
+    taskId: task.id,
+    instructions: 'SIMULATE_FAIL_INITIAL',
+  });
+  const r1 = await engine.waitForCodex(mission.id, task.id, 30, 1);
+  assert.equal(r1.finished, true);
+  assert.equal(r1.codexRun?.status, 'failed');
+  assert.match(r1.codexRun?.error ?? '', /insufficient balance/i);
+
+  const retried = await engine.handleHumanAction({
+    missionId: mission.id,
+    taskId: task.id,
+    action: 'retry_round',
+    note: 'FORCE_GOOD',
+  });
+  assert.equal(retried.ok, true);
+  assert.equal(retried.roundNumber, 2);
+  assert.equal(engine.store.getMission(mission.id)?.config.maxRoundsPerTask, 2);
+
+  const r2 = await engine.waitForCodex(mission.id, task.id, 30, 2);
+  assert.equal(r2.finished, true);
+  assert.equal(r2.codexRun?.status, 'completed');
+
+  await engine.submitReview({
+    missionId: mission.id,
+    taskId: task.id,
+    expectedRoundNumber: 2,
+    verdict: 'approved',
+    summary: 'Passed on retry',
+    criteriaResults: [{ id: 'AC-1', passed: true }],
+  });
+  await assert.rejects(
+    engine.handleHumanAction({ missionId: mission.id, taskId: task.id, action: 'retry_round' }),
+    /Only failed, cancelled or interrupted rounds can be retried/,
+  );
+
+  // Force-approving a task whose latest round failed must also reject retry_round
+  await engine.dispatchCodex({
+    missionId: mission.id,
+    taskId: task2.id,
+    instructions: 'SIMULATE_FAIL_INITIAL',
+  });
+  const t2r1 = await engine.waitForCodex(mission.id, task2.id, 30, 1);
+  assert.equal(t2r1.codexRun?.status, 'failed');
+  await engine.handleHumanAction({
+    missionId: mission.id,
+    taskId: task2.id,
+    action: 'force_approve',
+    note: 'Handled manually',
+  });
+  await assert.rejects(
+    engine.handleHumanAction({ missionId: mission.id, taskId: task2.id, action: 'retry_round' }),
+    /Only failed, cancelled or interrupted rounds can be retried/,
+  );
+});
+
+test('retry_round switches backup channel with fresh_retry and review supports Brain takeover closure', async (t) => {
+  const workspaceDir = makeTempGitWorkspace();
+  const dataDir = tempDir(t);
+  t.after(() => fs.rmSync(workspaceDir, { recursive: true, force: true, maxRetries: 3 }));
+
+  const engine = new OrchestratorEngine(dataDir, MOCK_CODEX);
+  const mission = engine.createMission({
+    title: 'Channel switch and Brain takeover',
+    goal: 'Verify backup channel retry and Brain takeover closure',
+    workspacePath: workspaceDir,
+    profileId: 'relay-compat',
+    tasks: [
+      { title: 'Switch channel on retry', description: 'Task 1', acceptanceCriteria: ['done'] },
+      { title: 'Brain direct takeover', description: 'Task 2', acceptanceCriteria: ['verified'] },
+    ],
+  });
+  const [task1, task2] = mission.tasks;
+
+  await engine.dispatchCodex({
+    missionId: mission.id,
+    taskId: task1.id,
+    instructions: 'SIMULATE_FAIL_INITIAL',
+  });
+  const r1 = await engine.waitForCodex(mission.id, task1.id, 30, 1);
+  assert.equal(r1.codexRun?.status, 'failed');
+  assert.match(
+    engine.store.getTask(mission.id, task1.id).task.rounds[0].promptSent,
+    /Verification budget: run ONLY the fast targeted check/,
+  );
+
+  // Unknown backup profile is rejected cleanly
+  await assert.rejects(
+    engine.handleHumanAction({
+      missionId: mission.id,
+      taskId: task1.id,
+      action: 'retry_round',
+      profileId: 'non-existent-profile',
+    }),
+    /Profile not found/,
+  );
+
+  // Switching channel uses fresh_retry and updates mission profileId
+  const switched = await engine.handleHumanAction({
+    missionId: mission.id,
+    taskId: task1.id,
+    action: 'retry_round',
+    profileId: 'official',
+    note: 'FORCE_GOOD',
+  });
+  assert.equal(switched.ok, true);
+  assert.equal(switched.switchedChannel, true);
+  assert.equal(switched.profileId, 'official');
+  const r2 = await engine.waitForCodex(mission.id, task1.id, 30, 2);
+  assert.equal(r2.codexRun?.status, 'completed');
+  assert.equal(engine.store.getMission(mission.id)?.config.profileId, 'official');
+  assert.equal(engine.store.getTask(mission.id, task1.id).task.rounds[1].mode, 'fresh_retry');
+
+  await engine.submitReview({
+    missionId: mission.id,
+    taskId: task1.id,
+    expectedRoundNumber: 2,
+    verdict: 'approved',
+    summary: 'Task 1 passed after channel switch',
+    criteriaResults: [{ id: 'AC-1', passed: true }],
+  });
+
+  // takenOverByBrain requires verdict === 'approved'
+  await assert.rejects(
+    engine.submitReview({
+      missionId: mission.id,
+      taskId: task2.id,
+      verdict: 'changes_requested',
+      takenOverByBrain: true,
+      summary: 'Invalid combination',
+    }),
+    /only be set when verdict is "approved"/,
+  );
+
+  // Task 2 has 0 Codex rounds yet; Brain takes over and closes mission cleanly
+  const takeover = await engine.submitReview({
+    missionId: mission.id,
+    taskId: task2.id,
+    verdict: 'approved',
+    takenOverByBrain: true,
+    summary: 'Brain completed Task 2 directly and verified all checks.',
+  });
+  assert.equal(takeover.outcome, 'approved');
+  assert.equal(takeover.takenOverByBrain, true);
+  assert.equal(takeover.missionStatus, 'completed');
+  const finalMission = engine.store.getMission(mission.id);
+  assert.equal(finalMission?.status, 'completed');
+  assert.equal(finalMission?.brainState.phase, 'done');
+  assert.equal(finalMission?.tasks[1].rounds[0]?.review?.takenOverByBrain, true);
 });

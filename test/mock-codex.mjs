@@ -86,6 +86,11 @@ if (isResume && prompt.includes('SIMULATE_RESUME_RATE_LIMIT')) {
   process.exit(1);
 }
 
+if (!isResume && prompt.includes('SIMULATE_FAIL_INITIAL') && !prompt.includes('FORCE_GOOD')) {
+  process.stderr.write('unexpected status 403 Forbidden: insufficient balance\n');
+  process.exit(1);
+}
+
 // Simulate a relay that rejects `--output-schema`
 if (hasOutputSchema && prompt.includes('SIMULATE_SCHEMA_ERROR')) {
   process.stderr.write('HTTP 400: unsupported parameter text.format json_schema\n');
@@ -129,21 +134,23 @@ const targetFile = path.join(cdDir, 'calc.mjs');
 const isReworkFresh = prompt.includes('Fresh Session Rework');
 const shouldFix = isResume || isReworkFresh || prompt.includes('FORCE_GOOD');
 
-if (prompt.includes('FAIL_FOREVER')) {
-  fs.writeFileSync(targetFile, 'export function add(a, b) { return a - b; }\n', 'utf8');
-} else if (!shouldFix) {
-  fs.writeFileSync(targetFile, 'export function add(a, b) { return a + b + 1; }\n', 'utf8');
-} else {
-  fs.writeFileSync(targetFile, 'export function add(a, b) { return a + b; }\n', 'utf8');
-}
+if (sandboxMode !== 'read-only') {
+  if (prompt.includes('FAIL_FOREVER')) {
+    fs.writeFileSync(targetFile, 'export function add(a, b) { return a - b; }\n', 'utf8');
+  } else if (!shouldFix) {
+    fs.writeFileSync(targetFile, 'export function add(a, b) { return a + b + 1; }\n', 'utf8');
+  } else {
+    fs.writeFileSync(targetFile, 'export function add(a, b) { return a + b; }\n', 'utf8');
+  }
 
-emit({
-  type: 'item.completed',
-  item: {
-    type: 'file_change',
-    changes: [{ kind: 'modify', path: 'calc.mjs' }],
-  },
-});
+  emit({
+    type: 'item.completed',
+    item: {
+      type: 'file_change',
+      changes: [{ kind: 'modify', path: 'calc.mjs' }],
+    },
+  });
+}
 emit({
   type: 'item.started',
   item: { type: 'command_execution', command: 'node -e "console.log(1+1)"' },

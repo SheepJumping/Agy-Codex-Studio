@@ -1,6 +1,6 @@
 ﻿import { useState } from 'react';
 import { Image } from '@phosphor-icons/react';
-import { extractVisualArtifacts } from '../plainText';
+import { classifyRunError, extractVisualArtifacts } from '../plainText';
 import { ActivityStream } from './ActivityStream';
 import { FilesDiffPanel } from './FilesDiffPanel';
 import { ReviewScorecard } from './ReviewScorecard';
@@ -57,6 +57,13 @@ export function StageDetailPanel({ task, round, detail, step, liveStep, onFollow
   const codexEvents = events.filter((event) => event.actor === 'codex' || event.kind === 'error');
   const verifications = round?.evidence.verificationRuns ?? [];
   const files = round?.evidence.filesChanged ?? [];
+  const thisRoundFiles = round?.evidence.thisRoundFiles;
+  const priorUnchangedCount = round?.evidence.priorUnchangedCount;
+  const hasPriorSplit = Boolean(thisRoundFiles && priorUnchangedCount && priorUnchangedCount > 0);
+  const thisRoundSet = hasPriorSplit ? new Set(thisRoundFiles) : undefined;
+  const roundFiles = thisRoundSet ? files.filter((file) => thisRoundSet.has(file.path)) : files;
+  const runError = classifyRunError(round?.codexRun.error);
+  const takenOver = Boolean(round?.review?.verdict === 'approved' && round.review.takenOverByBrain);
   const subagents = round?.codexRun.subagents ?? [];
   const effectiveMakingView = makingView === 'subagents' && subagents.length === 0 ? 'activity' : makingView;
   const outputStage = step === 4 || step === 6;
@@ -104,7 +111,7 @@ export function StageDetailPanel({ task, round, detail, step, liveStep, onFollow
         {raw ? (
           <div className="stage-raw-grid">
             <section><h3>完整活动流</h3><EventList events={events} /></section>
-            <section><h3>本轮改动</h3><FilesDiffPanel filesChanged={files} diffStat={round?.evidence.diffStat} diffPatch={detail?.diffPatch} diffTruncated={detail?.diffTruncated} onOpenFile={onOpenFile} /></section>
+            <section><h3>本轮改动</h3><FilesDiffPanel filesChanged={files} thisRoundFiles={thisRoundFiles} priorUnchangedCount={priorUnchangedCount} diffStat={round?.evidence.diffStat} diffPatch={detail?.diffPatch} diffTruncated={detail?.diffTruncated} onOpenFile={onOpenFile} /></section>
             <section><h3>完整审查</h3><ReviewScorecard criteria={task.acceptanceCriteria} round={round} /></section>
             {subagents.length > 0 && <section className="stage-raw-subagents"><h3>子代理 · {subagents.length}</h3><SubagentPanel subagents={subagents} /></section>}
           </div>
@@ -122,7 +129,34 @@ export function StageDetailPanel({ task, round, detail, step, liveStep, onFollow
             <section className="stage-evidence-block"><h3>交接记录</h3><ActivityStream events={dispatchEvents} /></section>
           </div>
         ) : step === 3 ? (
-          <section className="stage-evidence-block"><div className="stage-body-toolbar"><h3>制作过程</h3><span className="muted">本轮改动 {files.length} 个文件</span><div><button type="button" className={`chip-btn ${effectiveMakingView === 'activity' ? 'active' : ''}`} onClick={() => setMakingView('activity')}>制作日志</button>{subagents.length > 0 && <button type="button" className={`chip-btn ${effectiveMakingView === 'subagents' ? 'active' : ''}`} onClick={() => setMakingView('subagents')}>子代理 ({subagents.length})</button>}<button type="button" className={`chip-btn ${effectiveMakingView === 'diff' ? 'active' : ''}`} onClick={() => setMakingView('diff')}>本轮改动</button></div></div>{effectiveMakingView === 'activity' && subagents.length > 0 && <div className="subagent-live-strip"><span>共 {subagents.length} 个子代理 · 点击切换到「子代理」视图查看每个子代理内部实时操作</span><SubagentPanel subagents={subagents} compact onSelectAgent={(id) => { setExpandedSubagentId(id); setMakingView('subagents'); }} /></div>}{effectiveMakingView === 'activity' ? <ActivityStream events={codexEvents} /> : effectiveMakingView === 'subagents' ? <SubagentPanel subagents={subagents} expandAgentId={expandedSubagentId} /> : <FilesDiffPanel filesChanged={files} diffStat={round?.evidence.diffStat} diffPatch={detail?.diffPatch} diffTruncated={detail?.diffTruncated} onOpenFile={onOpenFile} />}</section>
+          <section className="stage-evidence-block">
+            <div className="stage-body-toolbar">
+              <h3>制作过程</h3>
+              <span className="muted">
+                本轮改动 {roundFiles.length} 个文件{hasPriorSplit ? `（另有 ${priorUnchangedCount} 个前置未改）` : ''}
+              </span>
+              <div>
+                <button type="button" className={`chip-btn ${effectiveMakingView === 'activity' ? 'active' : ''}`} onClick={() => setMakingView('activity')}>制作日志</button>
+                {subagents.length > 0 && <button type="button" className={`chip-btn ${effectiveMakingView === 'subagents' ? 'active' : ''}`} onClick={() => setMakingView('subagents')}>子代理 ({subagents.length})</button>}
+                <button type="button" className={`chip-btn ${effectiveMakingView === 'diff' ? 'active' : ''}`} onClick={() => setMakingView('diff')}>本轮改动</button>
+              </div>
+            </div>
+            {runError && (
+              <details className="run-error-box">
+                <summary>
+                  <strong>{runError.title}</strong>
+                  <span>{runError.hint}</span>
+                </summary>
+                <pre className="code-pre">{runError.raw}</pre>
+              </details>
+            )}
+            {effectiveMakingView === 'activity' && subagents.length > 0 && <div className="subagent-live-strip"><span>共 {subagents.length} 个子代理 · 点击切换到「子代理」视图查看每个子代理内部实时操作</span><SubagentPanel subagents={subagents} compact onSelectAgent={(id) => { setExpandedSubagentId(id); setMakingView('subagents'); }} /></div>}
+            {effectiveMakingView === 'activity'
+              ? <ActivityStream events={codexEvents} />
+              : effectiveMakingView === 'subagents'
+                ? <SubagentPanel subagents={subagents} expandAgentId={expandedSubagentId} />
+                : <FilesDiffPanel filesChanged={files} thisRoundFiles={thisRoundFiles} priorUnchangedCount={priorUnchangedCount} diffStat={round?.evidence.diffStat} diffPatch={detail?.diffPatch} diffTruncated={detail?.diffTruncated} onOpenFile={onOpenFile} />}
+          </section>
         ) : step === 4 ? (
           <div className="stage-content-grid">
             <section className="stage-evidence-block"><h3>独立校验命令 · {verifications.filter((item) => item.passed).length}/{verifications.length} 项通过</h3>{verifications.length ? <div className="issue-list">{verifications.map((item) => <details className="event-card verification-item" key={item.id}><summary><code>$ {item.command}</code><span className={`pill ${item.passed ? 'success' : 'danger'}`}>{item.passed ? 'PASS' : `FAIL · ${item.exitCode ?? '?'}`} · {(item.durationMs / 1000).toFixed(1)}s</span></summary>{(item.stdoutTail || item.stderrTail) && <pre className="code-pre">{[item.stdoutTail, item.stderrTail].filter(Boolean).join('\n--- stderr ---\n')}</pre>}</details>)}</div> : <p className="muted">本轮尚未执行独立校验命令。</p>}</section>
@@ -134,7 +168,7 @@ export function StageDetailPanel({ task, round, detail, step, liveStep, onFollow
               {artifacts}
               {(!readOnly || files.length > 0 || detail?.diffPatch) && <>
                 <h3>变更文件与 Unified Diff</h3>
-                <FilesDiffPanel filesChanged={files} diffStat={round?.evidence.diffStat} diffPatch={detail?.diffPatch} diffTruncated={detail?.diffTruncated} onOpenFile={onOpenFile} />
+                <FilesDiffPanel filesChanged={files} thisRoundFiles={thisRoundFiles} priorUnchangedCount={priorUnchangedCount} diffStat={round?.evidence.diffStat} diffPatch={detail?.diffPatch} diffTruncated={detail?.diffTruncated} onOpenFile={onOpenFile} />
               </>}
               {readOnly && !reviewText && <p className="muted">等待 Codex 提交评审报告。</p>}
             </section>
@@ -143,7 +177,23 @@ export function StageDetailPanel({ task, round, detail, step, liveStep, onFollow
           <section className="stage-evidence-block"><ReviewScorecard criteria={task.acceptanceCriteria} round={round} /></section>
         ) : (
           <div className="stage-content-grid">
-            <section className="stage-evidence-block"><h3>阶段结果</h3><div className={`stage-verdict ${round?.review?.verdict ?? task.status}`}>{round?.review?.verdict === 'approved' ? '验收通过' : round?.review?.verdict === 'changes_requested' ? '打回返工' : round?.review?.verdict === 'escalate_to_human' || task.status === 'blocked_max_rounds' ? '熔断转人工' : task.status === 'failed' || task.status === 'cancelled' ? '执行中断' : '阶段结果待定'}</div>{round?.review?.summary && <p>{round.review.summary}</p>}{round?.review?.issues.length ? <ReviewScorecard criteria={task.acceptanceCriteria} round={round} /> : null}</section>
+            <section className="stage-evidence-block">
+              <h3>阶段结果</h3>
+              <div className={`stage-verdict ${round?.review?.verdict ?? task.status}`}>
+                {takenOver ? '主脑接管通过' : round?.review?.verdict === 'approved' ? '验收通过' : round?.review?.verdict === 'changes_requested' ? '打回返工' : round?.review?.verdict === 'escalate_to_human' || task.status === 'blocked_max_rounds' ? '熔断转人工' : task.status === 'failed' || task.status === 'cancelled' ? '执行中断' : '阶段结果待定'}
+              </div>
+              {runError && (
+                <details className="run-error-box">
+                  <summary>
+                    <strong>{runError.title}</strong>
+                    <span>{runError.hint}</span>
+                  </summary>
+                  <pre className="code-pre">{runError.raw}</pre>
+                </details>
+              )}
+              {round?.review?.summary && <p>{round.review.summary}</p>}
+              {round?.review?.issues.length ? <ReviewScorecard criteria={task.acceptanceCriteria} round={round} /> : null}
+            </section>
             <section className="stage-evidence-block">
               <h3>Codex 交付自述{reviewText && !separateSummary && ' · 评审报告正文'}</h3>
               {separateSummary && <p>{summary}</p>}
@@ -152,9 +202,9 @@ export function StageDetailPanel({ task, round, detail, step, liveStep, onFollow
               {!summary && !message && <p className="muted">本轮未返回交付说明。</p>}
               {report?.risks_or_blockers?.map((risk) => <p className="muted" key={risk}>{risk}</p>)}
               {artifacts}
-              {(!readOnly || files.length > 0) && <>
-                <h3>交付文件 · {files.length}</h3>
-                {files.length ? <div className="delivery-files">{files.map((file) => <button key={file.path} type="button" className="file-row" onClick={() => onOpenFile(file.path)}>{file.path}<span className="muted">+{file.additions} −{file.deletions}</span></button>)}</div> : <p className="muted">暂无已采集文件。</p>}
+              {(!readOnly || roundFiles.length > 0) && <>
+                <h3>交付文件 · {roundFiles.length}{hasPriorSplit ? `（另有 ${priorUnchangedCount} 个前置未改）` : ''}</h3>
+                {roundFiles.length ? <div className="delivery-files">{roundFiles.map((file) => <button key={file.path} type="button" className="file-row" onClick={() => onOpenFile(file.path)}>{file.path}<span className="muted">+{file.additions} −{file.deletions}</span></button>)}</div> : <p className="muted">暂无已采集文件。</p>}
               </>}
               <p className="muted">校验通过 {verifications.filter((item) => item.passed).length}/{verifications.length} 项</p>
             </section>
