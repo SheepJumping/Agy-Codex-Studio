@@ -182,6 +182,7 @@ export interface CodexRunState {
   useOutputSchema?: boolean;
   fallbackTriggered?: string;
   startedAt: string;
+  lastActivityAt?: string;
   finishedAt?: string;
   exitCode?: number | null;
   currentActivity: string;

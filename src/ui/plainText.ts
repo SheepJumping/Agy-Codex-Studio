@@ -12,6 +12,47 @@ const providerTypeLabels: Record<CodexProviderType, string> = {
   inherit: '本机默认',
 };
 
+export function extractVisualArtifacts(round?: RoundRecord): string[] {
+  if (!round) return [];
+  const paths = new Set<string>();
+  function add(candidate: string) {
+    const path = candidate.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
+    if (!/[^/]\.(?:png|jpe?g|webp)$/i.test(path) || path.startsWith('/') || path.startsWith('~/') ||
+        path.includes('..') || /[:?#<>|"*\x00-\x1f]|%(?:2e|2f|5c)/i.test(path)) return;
+    paths.add(path.replace(/\/{2,}/g, '/'));
+  }
+
+  const { structuredReport, lastMessage } = round.codexRun;
+  if (Array.isArray(structuredReport?.files_changed)) {
+    for (const path of structuredReport.files_changed) {
+      if (typeof path === 'string') add(path);
+    }
+  }
+  if (lastMessage) {
+    // Consume whole links and URIs so their labels or trailing segments cannot become local paths.
+    const tokens = /\[[^\[\]\n]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)|([`"'])([^\n]*?)\2|(?:data:|https?:\/\/)[^\s，。；、]+|[a-z]:[\\/][^\n,;，。；、]*?\.(?:png|jpe?g|webp)\b|[^\s`"'<>\[\](),;，。；、：（）]+/gi;
+    for (const [token, link, , quoted] of lastMessage.matchAll(tokens)) {
+      if (link !== undefined) {
+        add(link.replace(/\s+"[^"]*"$/, '').replace(/^<(.+)>$/, '$1').replaceAll('%20', ' '));
+      } else {
+        add(quoted ?? token.replace(/[.!。！]$/, ''));
+      }
+    }
+  }
+  return [...paths];
+}
+
+export function formatCurrentActivity(activity: string): string {
+  const line = activity.replace(/\s+/g, ' ').trim()
+    .replace(/^Running: /, '正在执行 · ')
+    .replace(/^Command ok: /, '命令成功 · ')
+    .replace(/^Command failed \(([^)]+)\): /, '命令失败 ($1) · ')
+    .replace(/^Editing: /, '正在编辑 · ')
+    .replace(/^Thinking: /, '正在分析 · ')
+    .replace(/^Completed \((\d+) file\(s\) changed\)$/, '已完成 · 改动 $1 个文件');
+  return line.length > 90 ? `${line.slice(0, 89)}…` : line;
+}
+
 function hostFromUrl(rawUrl?: string): string | undefined {
   if (!rawUrl) return undefined;
   try {
@@ -66,6 +107,11 @@ function formatCompactCount(n: number): string {
   return String(n);
 }
 
+export function roundTokenTotal(round: RoundRecord): number {
+  const usage = round.codexRun.incrementalTokenUsage ?? round.codexRun.tokenUsage;
+  return usage?.totalTokens ?? ((usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0));
+}
+
 export function formatRoundMetrics(round?: RoundRecord): string | undefined {
   if (!round) return undefined;
   const parts: string[] = [];
@@ -73,7 +119,7 @@ export function formatRoundMetrics(round?: RoundRecord): string | undefined {
   if (dur) parts.push(`耗时 ${dur}`);
 
   const usage = round.codexRun.incrementalTokenUsage ?? round.codexRun.tokenUsage;
-  const total = usage?.totalTokens ?? ((usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0));
+  const total = roundTokenTotal(round);
   if (total > 0) {
     const input = usage?.inputTokens ?? 0;
     const cached = usage?.cachedInputTokens ?? 0;
@@ -97,8 +143,7 @@ export function formatMissionMetrics(mission?: MissionRecord): string | undefine
       const start = Date.parse(round.codexRun.startedAt);
       const end = round.codexRun.finishedAt ? Date.parse(round.codexRun.finishedAt) : Date.now();
       if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) durationMs += end - start;
-      const usage = round.codexRun.incrementalTokenUsage ?? round.codexRun.tokenUsage;
-      totalTokens += usage?.totalTokens ?? ((usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0));
+      totalTokens += roundTokenTotal(round);
     }
   }
   const seconds = Math.floor(durationMs / 1000);

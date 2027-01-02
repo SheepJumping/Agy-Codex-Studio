@@ -12,6 +12,7 @@ export interface GitBaseline {
   workspaceRoot?: string;
   baseHead?: string;
   gitStatusBefore: string[];
+  untrackedSnapshot?: Record<string, { size: number; mtimeMs: number }>;
 }
 
 async function resolveGitWorktreeRoot(workspacePath: string): Promise<string | undefined> {
@@ -38,6 +39,40 @@ async function runGit(workspacePath: string, args: string[], timeoutMs = 15000):
   }
 }
 
+async function readGitStatus(root: string) {
+  const status = await runGit(root, ['status', '--porcelain', '-z', '-uall']);
+  if (!status.ok) return [];
+  const records = status.stdout.split('\0');
+  const entries = [];
+  for (let i = 0; i < records.length; i++) {
+    const line = records[i];
+    if (line.length < 4) continue;
+    const code = line.slice(0, 2);
+    const relPath = line.slice(3);
+    // With -z, renames and copies put the original path in the next record.
+    const display = /[RC]/.test(code) ? `${code} ${records[++i]} -> ${relPath}` : line;
+    entries.push({ code, relPath, display });
+  }
+  return entries;
+}
+
+function statusPreview(entries: { display: string }[]): string[] {
+  const limit = 80;
+  const lines = entries.slice(0, limit).map((entry) => entry.display);
+  if (entries.length > limit) lines.push(`... (+${entries.length - limit} more entries)`);
+  return lines;
+}
+
+function fingerprint(root: string, relPath: string) {
+  try {
+    const { size, mtimeMs } = fs.statSync(path.join(root, relPath));
+    return { size, mtimeMs };
+  } catch {
+    // The file may have disappeared or become inaccessible since git status.
+    return undefined;
+  }
+}
+
 export async function captureGitBaseline(workspacePath: string): Promise<GitBaseline> {
   const workspaceRoot = await resolveGitWorktreeRoot(workspacePath);
   if (!workspaceRoot) {
@@ -45,17 +80,23 @@ export async function captureGitBaseline(workspacePath: string): Promise<GitBase
   }
 
   const head = await runGit(workspaceRoot, ['rev-parse', '--short', 'HEAD']);
-  const status = await runGit(workspaceRoot, ['status', '--porcelain', '-uall']);
-  const gitStatusBefore = status.ok
-    ? status.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0)
-    : [];
-
-  return {
+  const entries = await readGitStatus(workspaceRoot);
+  const baseline: GitBaseline = {
     isGitRepo: true,
     workspaceRoot,
     baseHead: head.ok ? head.stdout.trim() : undefined,
-    gitStatusBefore,
+    gitStatusBefore: statusPreview(entries),
   };
+  if (!baseline.baseHead) {
+    const snapshot: NonNullable<GitBaseline['untrackedSnapshot']> = Object.create(null);
+    for (const { code, relPath } of entries) {
+      if (code !== '??') continue;
+      const stat = fingerprint(workspaceRoot, relPath);
+      if (stat) snapshot[relPath] = stat;
+    }
+    baseline.untrackedSnapshot = snapshot;
+  }
+  return baseline;
 }
 
 function mapPorcelainStatus(code: string): FileChangeStat['status'] {
@@ -133,10 +174,7 @@ export async function collectGitEvidence(
 
   const workspaceRoot = baseline.workspaceRoot ?? (await resolveGitWorktreeRoot(workspacePath)) ?? path.resolve(workspacePath);
 
-  const statusRes = await runGit(workspaceRoot, ['status', '--porcelain', '-uall']);
-  const gitStatusAfter = statusRes.ok
-    ? statusRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0)
-    : [];
+  const gitStatusAfter = await readGitStatus(workspaceRoot);
 
   // Use git diff HEAD when HEAD exists, otherwise git diff
   const diffArgs = baseline.baseHead ? ['diff', 'HEAD'] : ['diff'];
@@ -166,21 +204,14 @@ export async function collectGitEvidence(
   const filesChanged: FileChangeStat[] = [];
   const untrackedPatches: string[] = [];
 
-  for (const line of gitStatusAfter) {
-    if (line.length < 4) continue;
-    const code = line.slice(0, 2);
-    let relPath = line.slice(3).trim();
-    if (relPath.startsWith('"') && relPath.endsWith('"')) {
-      relPath = relPath.slice(1, -1);
-    }
-    // Handle renames "old -> new"
-    const arrowIdx = relPath.indexOf(' -> ');
-    if (arrowIdx >= 0) {
-      relPath = relPath.slice(arrowIdx + 4);
-    }
-
+  for (const { code, relPath } of gitStatusAfter) {
     const status = mapPorcelainStatus(code);
     if (status === 'untracked') {
+      const before = !baseline.baseHead && baseline.untrackedSnapshot?.[relPath];
+      if (before) {
+        const after = fingerprint(workspaceRoot, relPath);
+        if (!after || (before.size === after.size && before.mtimeMs === after.mtimeMs)) continue;
+      }
       const untracked = formatUntrackedFileDiff(workspaceRoot, relPath);
       filesChanged.push({
         path: relPath,
@@ -218,7 +249,7 @@ export async function collectGitEvidence(
     isGitRepo: true,
     baseHead: baseline.baseHead,
     gitStatusBefore: baseline.gitStatusBefore,
-    gitStatusAfter,
+    gitStatusAfter: statusPreview(gitStatusAfter),
     filesChanged,
     diffStat,
     diffPatchFile,

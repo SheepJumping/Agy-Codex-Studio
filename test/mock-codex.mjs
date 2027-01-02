@@ -64,7 +64,7 @@ fs.writeFileSync(
     sandboxMode,
     configOverrides,
     codexHome: process.env.CODEX_HOME || null,
-    baseUrl: process.env.OPENAI_BASE_URL || null,
+    baseUrl: process.env.OPENAI_BASE_URL ?? null,
   }),
   'utf8',
 );
@@ -73,6 +73,11 @@ fs.writeFileSync(
 if (isResume && prompt.includes('SIMULATE_RELAY_RESUME_FAIL')) {
   process.stderr.write('Error: relay does not support previous_response_id resume\n');
   process.exit(2);
+}
+
+if (isResume && prompt.includes('SIMULATE_MODEL_404')) {
+  process.stderr.write('unexpected status 404 Not Found: Model "gpt-6.3-astra" is not supported\n');
+  process.exit(1);
 }
 
 // Simulate a non-retryable rate-limit error on `codex exec resume`
@@ -101,6 +106,7 @@ if (prompt.includes('SIMULATE_SUBAGENT')) {
     const rollout = [
       { type: 'session_meta', payload: { agent_nickname: 'explorer', agent_role: 'explorer', model: 'mock-codex' } },
       { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ command: 'node -e "console.log(\'subagent\')"' }) } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'exec', arguments: JSON.stringify({ cmd: 'powershell.exe -Command "git status"' }) } },
       { type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', arguments: JSON.stringify({ patch: '*** Begin Patch\n*** Update File: src/example.ts\n*** End Patch' }) } },
       { type: 'response_item', payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Reviewed the requested files and applied a focused change.' }] } },
       { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Subagent finished the requested inspection.' }] } },

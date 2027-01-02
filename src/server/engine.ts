@@ -5,7 +5,7 @@ import { runVerificationCommand } from './git-evidence.js';
 import { acquireWorkspaceLock, WorkspaceBusyError } from './workspace-lock.js';
 import { ProfileManager } from './profiles.js';
 import { buildInitialTaskPrompt, buildReworkPrompt } from './prompts.js';
-import { makeId, OrchestratorStore } from './store.js';
+import { makeId, OrchestratorStore, type PruneMissionOptions } from './store.js';
 import type {
   BrainPhase,
   CodexConnectionProfile,
@@ -81,7 +81,7 @@ export class OrchestratorEngine {
   readonly runner: CodexRunner;
 
   constructor(dataDir: string, codexBinOverride?: string) {
-    this.store = new OrchestratorStore(dataDir);
+    this.store = new OrchestratorStore(dataDir, (missionId, taskId) => this.runner.isTaskActive(missionId, taskId));
     this.profiles = new ProfileManager(dataDir);
     this.runner = new CodexRunner(this.store, codexBinOverride);
   }
@@ -199,7 +199,26 @@ export class OrchestratorEngine {
     };
 
     this.store.saveMission(mission);
+    try {
+      this.pruneMissions();
+    } catch (err) {
+      // A cleanup failure must not make the caller retry an already saved mission.
+      console.warn('Mission retention cleanup failed:', err);
+    }
     return mission;
+  }
+
+  deleteMission(missionId: string): boolean {
+    if (!this.store.getMission(missionId)) throw new Error(`Mission not found: ${missionId}`);
+    if (!this.store.deleteMission(missionId)) {
+      throw new Error(`Cannot delete mission ${missionId}: a task is active or locked by a live process.`);
+    }
+    return true;
+  }
+
+  pruneMissions(options?: PruneMissionOptions) {
+    const deletedIds = this.store.pruneCompletedMissions(options);
+    return { deletedIds, remainingCount: this.store.missionCount };
   }
 
   updateBrainStatus(missionId: string, phase: BrainPhase, message: string): MissionRecord {

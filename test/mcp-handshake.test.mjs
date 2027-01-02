@@ -60,12 +60,13 @@ test('MCP stdio server exposes streamlined 3-tool model surface with annotations
     });
     assert.ok(init.result?.capabilities?.tools);
     assert.ok(init.result?.capabilities?.resources);
+    assert.equal(init.result.serverInfo.version, JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version);
 
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
     const toolsResp = await rpc(2, 'tools/list');
     const tools = toolsResp.result.tools;
-    const modelTools = tools.filter((t) => !t._meta?.ui?.visibility?.includes('app'));
+    const modelTools = tools.filter((t) => !t._meta?.ui?.visibility || t._meta.ui.visibility.includes('model'));
     assert.deepEqual(
       modelTools.map((t) => t.name).sort(),
       ['open_dashboard', 'studio_action', 'studio_inspect'],
@@ -86,7 +87,9 @@ test('MCP stdio server exposes streamlined 3-tool model surface with annotations
     assert.equal(actionTool.annotations?.readOnlyHint, false);
     assert.equal(actionTool.annotations?.destructiveHint, false);
 
-    for (const appToolName of ['app_get_snapshot', 'app_get_round_detail', 'app_cancel_codex', 'app_human_action', 'app_open_workspace']) {
+    const appTools = ['app_get_snapshot', 'app_get_round_detail', 'app_cancel_codex', 'app_human_action', 'app_open_workspace', 'app_delete_mission'];
+    assert.equal(tools.length, 3 + appTools.length);
+    for (const appToolName of appTools) {
       const tool = tools.find((t) => t.name === appToolName);
       assert.deepEqual(tool?._meta?.ui?.visibility, ['app'], `${appToolName} must be app-only`);
     }
@@ -193,12 +196,14 @@ test('start_mission returns immediately and only a targeted running dashboard pr
     inspect({ action: 'wait', roundNumber: 1, timeoutSeconds: 0 }),
   ]);
   assert.equal(pending.structuredContent.nextAction, 'wait');
+  assert.ok(Number.isInteger(pending.structuredContent.idleSeconds) && pending.structuredContent.idleSeconds >= 0);
   const summary = dashboard.content[0].text;
   assert.match(summary, /CODEX RUNNING — DO NOT END TURN/);
   assert.ok(summary.includes(`missionId: "${missionId}", taskId: "${taskId}", roundNumber: 1`));
   release();
   const done = await inspect({ action: 'wait', roundNumber: 1, timeoutSeconds: 10 });
   assert.equal(done.structuredContent.nextAction, 'verify');
+  assert.equal(done.structuredContent.idleSeconds, undefined);
   const inactive = await call('open_dashboard', { missionId });
   assert.doesNotMatch(inactive.content[0].text, /DO NOT END TURN/);
 });
@@ -239,8 +244,8 @@ for (const waitSeconds of [0, 5, 1]) {
   });
 }
 
-test('review waits by default for the next task and reports done after its approval', async (t) => {
-  const { action, start } = await studio(t);
+test('review waits for the next task and app_delete_mission refreshes the snapshot after final approval', async (t) => {
+  const { action, call, start, dataDir } = await studio(t);
   const first = await action({ action: 'dispatch', instructions: 'FORCE_GOOD' });
   assert.equal(first.structuredContent.nextAction, 'verify');
   const approve = { action: 'review', verdict: 'approved', summary: 'Accepted', expectedRoundNumber: 1 };
@@ -251,6 +256,17 @@ test('review waits by default for the next task and reports done after its appro
   assert.equal(next.structuredContent.nextAction, 'verify');
   const done = await action({ ...approve, taskId });
   assert.equal(done.structuredContent.nextAction, 'done');
+  const { missionId } = start;
+  const before = await call('app_get_snapshot', { missionId });
+  assert.equal(before.structuredContent.activeMission.status, 'completed');
+  const removed = await call('app_delete_mission', { missionId });
+  assert.ok(!removed.isError, removed.content[0].text);
+  const { deletedIds, snapshot } = removed.structuredContent;
+  assert.deepEqual(deletedIds, [missionId]);
+  assert.deepEqual(snapshot.missions, []);
+  assert.equal(snapshot.activeMission, null);
+  assert.equal(snapshot.activeRoundEventCount, 0);
+  assert.equal(fs.existsSync(path.join(dataDir, 'missions', missionId)), false);
 });
 
 test('review rejects a stale round and preserves approval when the next dispatch is blocked', async (t) => {

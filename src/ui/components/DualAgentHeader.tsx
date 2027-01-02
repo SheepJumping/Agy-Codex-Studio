@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Brain, Cpu, Sparkle, TerminalWindow } from '@phosphor-icons/react';
-import { formatLimitResetTime } from '../plainText';
+import { formatCurrentActivity, formatLimitResetTime, roundTokenTotal } from '../plainText';
 import type { BrainPhase, MissionRecord, TaskRecord } from '../types';
 
 interface Props {
@@ -23,12 +23,8 @@ const BRAIN_PHASE_LABELS: Record<BrainPhase, { label: string; tone: string }> = 
   done: { label: '全部验收通过', tone: 'success' },
 };
 
-function formatElapsed(startedAt?: string, finishedAt?: string): string {
-  if (!startedAt) return '—';
-  const start = Date.parse(startedAt);
-  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
-  if (Number.isNaN(start) || Number.isNaN(end)) return '—';
-  const sec = Math.max(0, Math.floor((end - start) / 1000));
+function formatElapsed(sec: number): string {
+  if (!Number.isFinite(sec)) return '—';
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
@@ -60,6 +56,12 @@ export const DualAgentHeader: React.FC<Props> = ({
     return () => clearInterval(id);
   }, [isCodexRunning]);
 
+  const run = latestRound?.codexRun;
+  const now = Date.now();
+  const end = run?.finishedAt ? Date.parse(run.finishedAt) : isCodexRunning ? now : NaN;
+  const elapsedSec = run ? Math.max(0, Math.floor((end - Date.parse(run.startedAt)) / 1000)) : NaN;
+  const idleSec = isCodexRunning && run ? Math.floor((now - Date.parse(run.lastActivityAt ?? run.startedAt)) / 1000) : 0;
+  const highUsage = elapsedSec >= 15 * 60 || (latestRound && roundTokenTotal(latestRound) >= 10_000_000);
   const brainInfo = BRAIN_PHASE_LABELS[mission.brainState.phase];
 
   const codexTone = isCodexRunning
@@ -138,14 +140,16 @@ export const DualAgentHeader: React.FC<Props> = ({
             </div>
           </div>
           <div className="agent-message">
-            {latestRound?.codexRun.currentActivity ?? '等待主脑派发任务…'}
+            {run ? formatCurrentActivity(run.currentActivity) : '等待主脑派发任务…'}
           </div>
+          {idleSec >= 180 && <span className="pill warning agent-notice">已静默 {formatElapsed(idleSec)}，可查看日志或中止</span>}
+          {highUsage && <span className="pill warning agent-notice">本轮耗时/消耗较高，注意是否陷入反复试错</span>}
           <div className="agent-submeta">
             <span>服务商: {providerName}</span>
             <span>模型: {model}</span>
             {effort && <span>强度: {effort}</span>}
             {subagents.length > 0 && <span className="subagent-header-count">子代理: {subagents.length} 个{activeSubagentCount > 0 && <strong>（{activeSubagentCount} 干活中）</strong>}</span>}
-            <span>耗时: {formatElapsed(latestRound?.codexRun.startedAt, latestRound?.codexRun.finishedAt)}</span>
+            <span>耗时: {formatElapsed(elapsedSec)}</span>
             <span>沙箱: {latestRound?.codexRun.sandboxMode ?? mission.config.sandboxMode}</span>
             {resetTime && <span style={{ color: 'var(--text-warning)' }}>额度预计 {resetTime} 恢复</span>}
             {latestRound?.codexRun.fallbackTriggered && (

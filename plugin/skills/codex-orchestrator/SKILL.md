@@ -8,7 +8,7 @@ description: >-
   review loop, or inspect the AGY × Codex dashboard.
 ---
 
-# Agy-Codex-Studio v1.1.0 — Brain workflow
+# Agy-Codex-Studio v1.2.0 — Brain workflow
 
 Antigravity plans and independently reviews each task. Local Codex CLI executes it.
 Use the `agy-codex_orchestrator` tools `open_dashboard` and `studio_inspect` for
@@ -38,6 +38,8 @@ or a dashboard refresh still requires another wait when the round is active.
 
 Use the newer `wait` result if the dashboard still shows an earlier running
 snapshot. Opening `open_dashboard({})` only displays the overview.
+Use `idleSeconds` and recent events to investigate extended silence. The dashboard
+warns about inactivity and high usage. Keep waiting while the round is active.
 
 ## Follow nextAction
 
@@ -56,6 +58,9 @@ snapshot. Opening `open_dashboard({})` only displays the overview.
   For read-only review, use `studio_inspect({ action: "review_package", missionId, taskId, roundNumber })`.
   If the structured summary is absent, `Codex Response` shows the last message.
   Treat any report as a claim to verify.
+  In a repository without `HEAD`, check new or changed untracked files against the
+  pre-round snapshot. The status preview is capped at 80 entries. Verify reported
+  images using their workspace-relative paths.
 - Submit `studio_action` with `action: "review"`, `missionId`, `taskId`,
   `expectedRoundNumber`, `verdict`, `summary` and `criteriaResults`. Recheck the
   latest round after a stale review error.
@@ -71,9 +76,11 @@ snapshot. Opening `open_dashboard({})` only displays the overview.
   comment wording — fold trivial polish into `nextTaskInstructions` if another
   task follows, or approve and note it briefly in the final summary. Leave edits
   to the executor.
-- On `inspect_failure` caused by rate-limit, quota, auth, or network errors, do
-  NOT blindly re-dispatch immediately; inform the user or pause so tokens and
-  quota are not wasted.
+- On `inspect_failure` caused by model availability, rate limits, quota, auth or
+  network errors, check the cause before retrying. For a model 404, report any
+  cached suggestions and confirm the intended model and provider. Cached models
+  may be unavailable on the active channel. Official profiles without `baseUrl`
+  clear the inherited `OPENAI_BASE_URL` for the child process.
 - Subsequent `dispatch` and auto-dispatch via `review` share a **45-second total
   budget per call** by default, including dispatch time. With `waitSeconds: 0`,
   `execution` is null. Follow `nextAction` using the new target from `execution`,

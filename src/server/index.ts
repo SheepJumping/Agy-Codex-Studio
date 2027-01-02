@@ -17,7 +17,7 @@ export { OrchestratorEngine } from './engine.js';
 export { OrchestratorStore } from './store.js';
 export { ProfileManager, BUILTIN_PROFILES } from './profiles.js';
 export { parseCodexConfigToml, inspectCodexEnvironment, readCodexModelsCache } from './codex-discovery.js';
-export { parseCodexJsonLine, parseRateLimitReset, resolveCodexBinary, isNonRetryableResumeError } from './codex-runner.js';
+export { cleanCommandDisplay, parseCodexJsonLine, parseRateLimitReset, resolveCodexBinary, isNonRetryableResumeError } from './codex-runner.js';
 export { parseCodexRolloutLine, SubagentRolloutTracker, extractSubagentCollabUpdate } from './subagent-tracker.js';
 export { captureGitBaseline, collectGitEvidence, runVerificationCommand } from './git-evidence.js';
 export { acquireWorkspaceLock, isMissionTaskLockedByLiveProcess, WorkspaceBusyError } from './workspace-lock.js';
@@ -70,12 +70,24 @@ function loadUiHtml(uiHtmlPath: string): string {
 </html>`;
 }
 
-function openInFileManager(targetPath: string, revealFile = false): Promise<void> {
-  const resolved = fs.realpathSync.native(path.resolve(targetPath));
-  if (!fs.existsSync(resolved)) {
-    return Promise.reject(new Error(`Path not found: ${resolved}`));
-  }
+function workspaceTarget(workspacePath: string, relativePath?: string): string {
+  const root = fs.realpathSync.native(workspacePath);
+  if (!relativePath) return root;
+  const assertInside = (candidate: string) => {
+    const rel = path.relative(root, candidate);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      throw new Error('Path escapes mission workspace.');
+    }
+  };
+  if (path.isAbsolute(relativePath)) throw new Error('Expected a relative workspace path.');
+  const candidate = path.resolve(root, relativePath);
+  assertInside(candidate);
+  const target = fs.realpathSync.native(candidate);
+  assertInside(target);
+  return target;
+}
 
+function openInFileManager(resolved: string, revealFile = false): Promise<void> {
   let cmd: string;
   let args: string[];
   if (process.platform === 'win32') {
@@ -131,6 +143,12 @@ function nextAfterWait(res: WaitResult): NextAction {
   }
 }
 
+function idleSeconds(res: WaitResult): number | undefined {
+  if (res.finished || !res.codexRun?.lastActivityAt) return undefined;
+  const last = Date.parse(res.codexRun.lastActivityAt);
+  return Number.isFinite(last) ? Math.max(0, Math.floor((Date.now() - last) / 1000)) : undefined;
+}
+
 function buildExecutionSummary(res: WaitResult) {
   return {
     missionId: res.missionId,
@@ -142,6 +160,7 @@ function buildExecutionSummary(res: WaitResult) {
     status: res.codexRun?.status ?? 'not_dispatched',
     taskStatus: res.taskStatus,
     currentActivity: res.codexRun?.currentActivity,
+    idleSeconds: idleSeconds(res),
     filesChangedCount: res.evidenceSummary?.filesChangedCount ?? 0,
     error: res.codexRun?.error,
     remainingRounds: res.remainingRounds,
@@ -252,7 +271,7 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
   const server = new Server(
     {
       name: 'agy-codex-orchestrator',
-      version: '1.1.1',
+      version: '1.2.0',
     },
     {
       capabilities: {
@@ -583,6 +602,21 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
         _meta: APP_ONLY_META,
       },
       {
+        name: 'app_delete_mission',
+        description: 'Delete one inactive mission or prune completed and cancelled missions, optionally within a workspace.',
+        annotations: LOCAL_ACTION_ANNOTATIONS,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            missionId: { type: 'string' },
+            pruneCompleted: { type: 'boolean', const: true },
+            workspacePath: { type: 'string' },
+          },
+          oneOf: [{ required: ['missionId'] }, { required: ['pruneCompleted'] }],
+        },
+        _meta: APP_ONLY_META,
+      },
+      {
         name: 'app_open_workspace',
         description: 'App-only endpoint to open a registered mission workspace directory (or reveal a file inside it) in the local OS file manager.',
         annotations: LOCAL_ACTION_ANNOTATIONS,
@@ -626,13 +660,14 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
                 typeof args.timeoutSeconds === 'number' ? args.timeoutSeconds : 90,
                 typeof args.roundNumber === 'number' ? args.roundNumber : undefined,
               );
-              const payload = { ...res, nextAction: nextAfterWait(res) };
+              const payload = { ...res, idleSeconds: idleSeconds(res), nextAction: nextAfterWait(res) };
               if (res.notDispatched) return textAndJson('该任务尚未派发轮次。', payload);
               const subCount = res.codexRun?.subagents?.length ?? 0;
               const subNote = subCount > 0 ? ` Subagents: ${subCount}.` : '';
+              const idleNote = payload.idleSeconds === undefined ? '' : ` Idle: ${payload.idleSeconds}s.`;
               const msg = res.finished
                 ? `Round ${res.roundNumber} finished (${res.codexRun?.status}, task: ${res.taskStatus}). Changed files: ${res.evidenceSummary?.filesChangedCount ?? 0}.${subNote}`
-                : `Round ${res.roundNumber} running (${res.codexRun?.currentActivity ?? 'working'}).${subNote}\n[CODEX RUNNING — DO NOT END TURN: call studio_inspect(action="wait") again.]`;
+                : `Round ${res.roundNumber} running (${res.codexRun?.currentActivity ?? 'working'}).${idleNote}${subNote}\n[CODEX RUNNING — DO NOT END TURN: call studio_inspect(action="wait") again.]`;
               return textAndJson(msg, payload);
             }
 
@@ -999,23 +1034,33 @@ export function createMcpServer(engine: OrchestratorEngine, uiHtmlPath: string):
           return textAndJson('ok', res);
         }
 
+        case 'app_delete_mission': {
+          let deletedIds: string[];
+          if (args.pruneCompleted === true && args.missionId === undefined) {
+            const workspacePath = args.workspacePath;
+            if (workspacePath !== undefined && (typeof workspacePath !== 'string' || !workspacePath.trim())) {
+              throw new Error('Expected a non-empty workspacePath.');
+            }
+            deletedIds = engine.pruneMissions({ deleteAllCompleted: true, workspacePath }).deletedIds;
+          } else if (typeof args.missionId === 'string' && args.missionId.trim() && args.pruneCompleted === undefined) {
+            engine.deleteMission(args.missionId);
+            deletedIds = [args.missionId];
+          } else {
+            throw new Error('Specify either missionId or pruneCompleted: true.');
+          }
+          return textAndJson('ok', { deletedIds, snapshot: engine.getDashboardSnapshot() });
+        }
+
         case 'app_open_workspace': {
           const mission = engine.store.getMission(String(args.missionId));
           if (!mission) {
             throw new Error(`Mission not found: ${String(args.missionId)}`);
           }
-          const rel = typeof args.relativePath === 'string' && args.relativePath.trim()
-            ? args.relativePath.trim()
-            : undefined;
-          let target = path.resolve(mission.workspacePath);
-          if (rel) {
-            const candidate = path.resolve(target, rel);
-            const relCheck = path.relative(target, candidate);
-            if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
-              throw new Error('Path escapes mission workspace.');
-            }
-            target = candidate;
+          if (args.relativePath !== undefined && typeof args.relativePath !== 'string') {
+            throw new Error('Expected a relative workspace path.');
           }
+          const rel = args.relativePath?.trim();
+          const target = workspaceTarget(mission.workspacePath, rel);
           await openInFileManager(target, Boolean(rel));
           return textAndJson(`Opened in file manager: ${target}`, {
             ok: true,

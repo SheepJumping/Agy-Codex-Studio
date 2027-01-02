@@ -5,11 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import {
   OrchestratorEngine,
   OrchestratorStore,
   WorkspaceBusyError,
   acquireWorkspaceLock,
+  captureGitBaseline,
+  cleanCommandDisplay,
+  collectGitEvidence,
   inspectCodexEnvironment,
   isNonRetryableResumeError,
   parseCodexJsonLine,
@@ -21,6 +25,21 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOCK_CODEX = path.join(__dirname, 'mock-codex.mjs');
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  return dir;
+}
+
+function setTestEnv(t, name, value) {
+  const previous = process.env[name];
+  t.after(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+  process.env[name] = value;
+}
 
 function makeTempGitWorkspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-ws-'));
@@ -141,6 +160,54 @@ test('L2 parser handles session metadata, tools, reasoning, messages, and comple
   assert.equal(complete?.resultSummary, 'Finished');
 });
 
+test('L2 exec counts as a command and strips the Windows PowerShell wrapper', () => {
+  const cmd = String.raw`"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "git status"`;
+  const activity = parseCodexRolloutLine(JSON.stringify({
+    type: 'response_item', payload: { type: 'function_call', name: 'exec', arguments: JSON.stringify({ cmd }) },
+  }));
+  assert.equal(activity.isCommand, true);
+  assert.equal(activity.title, 'Run: git status');
+  assert.equal(activity.detail, 'git status');
+});
+
+test('L1 and L2 collaboration summaries redact Fernet payloads, including result text', () => {
+  const message = '检查完成 gAAAAAB' + 'Ab9_-'.repeat(180) + '==';
+  for (const [name, args, summary] of [
+    ['spawn_agent', { task_name: 'review', message }, '派发子代理：review'],
+    ['send_message', { target: 'review', message }, '向 review 发送协作消息'],
+  ]) {
+    const payload = { type: 'function_call', name, arguments: JSON.stringify(args) };
+    const activity = parseCodexRolloutLine(JSON.stringify({ type: 'response_item', payload }));
+    assert.equal(activity.title, summary);
+    assert.equal(activity.detail, summary);
+    assert.ok(activity.detail.length <= 500);
+    assert.doesNotMatch(JSON.stringify(activity), /gAAAAAB/);
+    const parent = parseCodexJsonLine(JSON.stringify({
+      type: 'item.completed', item: { type: 'collab_tool_call', tool: name, ...args },
+    }));
+    assert.equal(parent.timelineEvent.detail, summary);
+    assert.doesNotMatch(JSON.stringify(parent.subagentUpdate), /gAAAAAB/);
+  }
+  // Also cover tokens shorter than the generic long-string redaction threshold.
+  const result = parseCodexRolloutLine(JSON.stringify({
+    type: 'response_item', payload: { type: 'message', role: 'assistant', content: message + ' gAAAAAB' + 'x'.repeat(90) + '。'.repeat(600) },
+  }));
+  assert.match(result.resultSummary, /^检查完成 \[encrypted\]/);
+  assert.ok(result.detail.length <= 500);
+  assert.doesNotMatch(JSON.stringify(result), /gAAAAAB/);
+});
+
+test('cleanCommandDisplay removes shell wrappers while preserving quoted arguments', () => {
+  for (const raw of [
+    String.raw`"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "npm test"`,
+    'cmd.exe /d /s /c "npm test"',
+    "/bin/bash -lc 'npm test'",
+    'powershell.exe -Command "cmd /c npm test"',
+  ]) assert.equal(cleanCommandDisplay(raw), 'npm test');
+  const direct = '"tools/my runner" "file with spaces"';
+  assert.equal(cleanCommandDisplay(direct), direct);
+});
+
 test('E2E tracks L1 and L2 subagent state without leaking filesystem paths', async () => {
   const workspaceDir = makeTempGitWorkspace();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-subagent-data-'));
@@ -161,9 +228,9 @@ test('E2E tracks L1 and L2 subagent state without leaking filesystem paths', asy
     assert.equal(state.status, 'closed');
     assert.match(state.resultSummary ?? '', /finished the requested inspection/i);
     assert.equal(state.rolloutTracked, true);
-    assert.ok(state.commandCount >= 1);
+    assert.equal(state.commandCount, 2);
     assert.ok(state.fileEditCount >= 1);
-    assert.ok(state.recentActivities.length >= 2);
+    assert.ok(state.recentActivities.some((activity) => activity.title === 'Run: git status'));
     assert.doesNotMatch(JSON.stringify(state), /agy-codex-isolated-home|[A-Z]:\\Users\\|\\\\Users\\/i);
   } finally {
     fs.rmSync(workspaceDir, { recursive: true, force: true });
@@ -648,6 +715,121 @@ test('parseRateLimitReset parses reset timestamps and transient reconnect error 
   }
 });
 
+test('dashboard review, artifacts and run warnings', async (t) => {
+  // The edge renderer avoids leaving the browser renderer's MessageChannel open in Node.
+  const { outputFiles } = await build({
+    stdin: {
+      resolveDir: path.resolve(__dirname, '../src/ui'),
+      contents: `
+        export { extractVisualArtifacts } from './plainText';
+        export { StageDetailPanel } from './components/StageDetailPanel';
+        export { DualAgentHeader } from './components/DualAgentHeader';
+        export { createElement } from 'react';
+        export { renderToStaticMarkup } from 'react-dom/server.edge';
+      `,
+    },
+    bundle: true, write: false, format: 'esm', minify: true,
+  });
+  const ui = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
+  const render = (component, props) => ui.renderToStaticMarkup(ui.createElement(component, props));
+
+  await t.test('extractVisualArtifacts accepts only local relative images and deduplicates paths', () => {
+    const paths = ui.extractVisualArtifacts({ codexRun: {
+      structuredReport: { files_changed: ['./art\\chart.png', 'art/chart.png', '../escape.jpg', 'C:\\out\\file.png', '/abs.png'] },
+      lastMessage: '[预览](art/final%20view.jpg) http://example.test/a.png [remote.png](https://example.test/b.jpg) art/../bad.jpg D:/dir/bad.png',
+    } });
+    assert.deepEqual(paths, ['art/chart.png', 'art/final view.jpg']);
+  });
+
+  await t.test('read-only evidence and delivery show the review body and image button', () => {
+    const round = {
+      roundNumber: 1, mode: 'initial', evidence: { filesChanged: [], verificationRuns: [] },
+      codexRun: { sandboxMode: 'read-only', lastMessage: '审查结论见 art/review.png', structuredReport: { summary: '摘要' } },
+    };
+    const task = { index: 0, title: 'Review', rounds: [round] };
+    for (const step of [4, 6]) {
+      const html = render(ui.StageDetailPanel, { round, task, step, liveStep: 6 });
+      assert.match(html, /审查结论见 art\/review\.png/);
+      assert.match(html, /aria-label="打开 art\/review\.png"/);
+    }
+  });
+
+  await t.test('silence and high usage warnings respect time and incremental token thresholds', () => {
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    function header(elapsed, idle, tokens) {
+      const codexRun = {
+        status: 'running', currentActivity: 'Running', startedAt: new Date(now - elapsed * 1000).toISOString(),
+        lastActivityAt: new Date(now - idle * 1000).toISOString(),
+        tokenUsage: { totalTokens: 12_000_000 }, incrementalTokenUsage: { totalTokens: tokens },
+      };
+      const activeTask = { rounds: [{ roundNumber: 2, codexRun }] };
+      const mission = { tasks: [activeTask], brainState: { phase: 'monitoring' }, config: { maxRoundsPerTask: 3 } };
+      return render(ui.DualAgentHeader, { mission, activeTask });
+    }
+    assert.doesNotMatch(header(899, 179, 9_999_999), /已静默|消耗较高/);
+    assert.match(header(899, 180, 0), /已静默/);
+    assert.match(header(900, 0, 0), /消耗较高/);
+    assert.match(header(60, 0, 10_000_000), /消耗较高/);
+  });
+});
+
+for (const extraFiles of [0, 81]) {
+  test(`Git without HEAD isolates round changes with ${extraFiles} extra untracked files`, async (t) => {
+    const root = tempDir(t);
+    execFileSync('git', ['init'], { cwd: root, stdio: 'ignore' });
+    const write = (name, content) => fs.writeFileSync(path.join(root, name), content);
+    write('preexisting.uasset', Buffer.from([0, 1, 2]));
+    write('modified_pre.txt', 'before');
+    for (let i = 0; i < extraFiles; i++) write(`000-${i}.txt`, 'unchanged');
+    const baseline = await captureGitBaseline(root);
+    assert.equal(baseline.isGitRepo, true);
+    assert.equal(baseline.baseHead, undefined);
+    assert.ok(baseline.untrackedSnapshot['preexisting.uasset']);
+    write('modified_pre.txt', 'updated during this round');
+    write('added_in_round.txt', 'new');
+    const patch = path.join(root, '.git', 'round.patch');
+    const evidence = await collectGitEvidence(root, baseline, patch, fs.writeFileSync);
+    assert.deepEqual(evidence.filesChanged.map((file) => file.path).sort(), ['added_in_round.txt', 'modified_pre.txt']);
+    assert.doesNotMatch(fs.readFileSync(patch, 'utf8'), /preexisting\.uasset/);
+    if (extraFiles) {
+      assert.equal(evidence.gitStatusBefore.length, 81);
+      assert.equal(evidence.gitStatusBefore.at(-1), '... (+3 more entries)');
+      assert.equal(evidence.gitStatusAfter.length, 81);
+      assert.equal(evidence.gitStatusAfter.at(-1), '... (+4 more entries)');
+    }
+  });
+}
+
+test('event offsets, tails and counts stay consistent across internal and external JSONL appends', (t) => {
+  const store = new OrchestratorStore(tempDir(t));
+  const file = store.getRoundEventsPath('mission', 0, 1);
+  const events = ['开始', '检查', '完成', '交付'].map((title, i) => ({
+    id: String(i), ts: new Date(i).toISOString(), actor: 'codex', kind: 'status', title,
+  }));
+  function check(expected) {
+    const total = expected.length;
+    assert.equal(store.countEvents(file), total);
+    assert.deepEqual(store.readEvents(file), { events: expected, total });
+    assert.deepEqual(store.readEvents(file, 1, 2), { events: expected.slice(1, 3), total });
+    assert.deepEqual(store.readTailEvents(file, 2), { events: expected.slice(-2), total });
+  }
+  check([]);
+  store.appendEvent(file, events[0]);
+  check(events.slice(0, 1));
+  fs.appendFileSync(file, JSON.stringify(events[1]) + '\n');
+  check(events.slice(0, 2));
+  const line = Buffer.from(JSON.stringify(events[2]) + '\n');
+  const split = line.indexOf('完') + 1;
+  fs.appendFileSync(file, line.subarray(0, split));
+  assert.deepEqual(store.readEvents(file, 2).events, []);
+  fs.appendFileSync(file, line.subarray(split));
+  store.appendEvent(file, events[3]);
+  check(events);
+  fs.truncateSync(file);
+  check([]);
+});
+
 function roundFixture(t) {
   const root = makeTempGitWorkspace();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-round-'));
@@ -656,7 +838,7 @@ function roundFixture(t) {
   t.after(async () => {
     try {
       for (const { missionId, taskId } of targets) {
-        await engine.waitForCodex(missionId, taskId, 10);
+        if (engine.store.getMission(missionId)) await engine.waitForCodex(missionId, taskId, 10);
       }
     } finally {
       for (const dir of [root, dataDir]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
@@ -673,6 +855,99 @@ function roundFixture(t) {
   }
   return { root, dataDir, engine, create };
 }
+
+test('Official clears inherited OPENAI_BASE_URL and model 404 preserves the session with cached suggestions', async (t) => {
+  const error = 'unexpected status 404 Not Found: Model "gpt-6.3-astra" is not supported';
+  assert.equal(isNonRetryableResumeError(error), true);
+  const { root, dataDir, engine, create } = roundFixture(t);
+  const home = path.join(dataDir, 'official-home');
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'models_cache.json'), JSON.stringify({
+    models: [{ slug: 'cached-test-model' }, { slug: 'private-test-model', visibility: 'hidden' }],
+  }));
+  setTestEnv(t, 'CODEX_HOME', home);
+  setTestEnv(t, 'OPENAI_BASE_URL', 'https://relay.invalid/v1');
+  engine.setDefaultProfile('official');
+  const target = create();
+  const { missionId, taskId } = target;
+  const lastCall = () => JSON.parse(fs.readFileSync(path.join(root, '.git', 'mock-codex-last-call.json'), 'utf8'));
+  await engine.dispatchCodex(target);
+  const first = await engine.waitForCodex(missionId, taskId, 10, 1);
+  assert.equal(first.codexRun.status, 'completed');
+  assert.equal(first.codexRun.profileId, 'official');
+  assert.ok(first.codexSessionId);
+  assert.equal(lastCall().baseUrl, null);
+  assert.equal(process.env.OPENAI_BASE_URL, 'https://relay.invalid/v1');
+
+  await engine.submitReview({ missionId, taskId, verdict: 'changes_requested', summary: 'SIMULATE_MODEL_404' });
+  const second = await engine.waitForCodex(missionId, taskId, 10, 2);
+  assert.equal(second.codexRun.status, 'failed');
+  assert.ok(second.codexRun.error.includes(error));
+  assert.match(second.codexRun.error, /Hint: available cached models: cached-test-model/);
+  assert.doesNotMatch(second.codexRun.error, /private-test-model/);
+  assert.equal(second.codexRun.fallbackTriggered, undefined);
+  assert.equal(second.codexSessionId, first.codexSessionId);
+  assert.equal(lastCall().resumeSessionId, first.codexSessionId);
+});
+
+test('deleteMission protects active work and removes the completed mission and its artifacts', async (t) => {
+  const { engine, create, dataDir } = roundFixture(t);
+  const target = create();
+  const { missionId, taskId } = target;
+  const dir = path.join(dataDir, 'missions', missionId);
+  await engine.dispatchCodex(target);
+  assert.throws(() => engine.deleteMission(missionId), /active or locked/);
+  assert.ok(fs.existsSync(dir));
+  const { codexRun } = await engine.waitForCodex(missionId, taskId, 10);
+  assert.equal(codexRun.status, 'completed');
+  const lastActivity = Date.parse(codexRun.lastActivityAt);
+  assert.ok(lastActivity >= Date.parse(codexRun.startedAt) && lastActivity <= Date.parse(codexRun.finishedAt));
+  const saved = new OrchestratorStore(dataDir).getTask(missionId, taskId).task;
+  assert.equal(saved.rounds[0].codexRun.lastActivityAt, codexRun.lastActivityAt);
+  await engine.submitReview({ missionId, taskId, verdict: 'approved', summary: 'Accepted' });
+  assert.equal(engine.store.getMission(missionId).status, 'completed');
+  assert.equal(engine.deleteMission(missionId), true);
+  assert.equal(engine.store.getMission(missionId), undefined);
+  assert.equal(fs.existsSync(dir), false);
+});
+
+function historyMission(engine, workspacePath, status) {
+  const mission = engine.createMission({
+    title: 'History', goal: 'Check retention', workspacePath, tasks: [{ title: 'Check', description: 'Check' }],
+  });
+  mission.status = status;
+  engine.store.saveMission(mission);
+  return mission.id;
+}
+
+test('pruneMissions limits bulk deletion to completed and cancelled missions in the chosen workspace', async (t) => {
+  const { engine, create, root, dataDir } = roundFixture(t);
+  setTestEnv(t, 'AGY_CODEX_MAX_MISSIONS', '60');
+  const completed = historyMission(engine, root, 'completed');
+  const cancelled = historyMission(engine, root, 'cancelled');
+  const other = historyMission(engine, dataDir, 'completed');
+  const pending = historyMission(engine, root, 'needs_human');
+  const active = create();
+  await engine.dispatchCodex(active);
+  const result = engine.pruneMissions({ deleteAllCompleted: true, workspacePath: root });
+  assert.deepEqual(result.deletedIds.sort(), [completed, cancelled].sort());
+  assert.equal(result.remainingCount, 3);
+  const remaining = new OrchestratorStore(dataDir).listMissionSummaries();
+  assert.deepEqual(remaining.map((item) => item.id).sort(), [other, pending, active.missionId].sort());
+});
+
+test('creating a mission automatically retains the newest eligible history across workspaces', (t) => {
+  const root = tempDir(t);
+  const engine = new OrchestratorEngine(path.join(root, 'data'), MOCK_CODEX);
+  setTestEnv(t, 'AGY_CODEX_MAX_MISSIONS', '1');
+  const pending = historyMission(engine, root, 'needs_human');
+  const older = historyMission(engine, root, 'completed');
+  const newest = historyMission(engine, tempDir(t), 'cancelled');
+  assert.ok(engine.store.getMission(older));
+  const created = historyMission(engine, root, 'planning');
+  assert.equal(fs.existsSync(path.join(engine.store.missionsDir, older)), false);
+  assert.deepEqual(engine.store.listMissionSummaries().map((item) => item.id).sort(), [pending, newest, created].sort());
+});
 
 test('concurrent dispatches reserve the same task before baseline capture and start only one R1', async (t) => {
   const { engine, create } = roundFixture(t);

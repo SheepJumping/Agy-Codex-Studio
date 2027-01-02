@@ -14,6 +14,21 @@ import type {
 } from './types.js';
 import { isMissionTaskLockedByLiveProcess } from './workspace-lock.js';
 
+export interface PruneMissionOptions {
+  keepCount?: number;
+  workspacePath?: string;
+  deleteAllCompleted?: boolean;
+}
+
+interface EventCacheEntry {
+  size: number;
+  mtimeMs: number;
+  ino: number;
+  // Preserve log offsets even when a line is malformed.
+  events: (TimelineEvent | undefined)[];
+  partial?: Buffer;
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -43,8 +58,9 @@ export class OrchestratorStore extends EventEmitter {
   readonly dataDir: string;
   readonly missionsDir: string;
   private missions = new Map<string, MissionRecord>();
+  private eventCache = new Map<string, EventCacheEntry>();
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, private readonly isTaskActive?: (missionId: string, taskId: string) => boolean) {
     super();
     this.setMaxListeners(100);
     this.dataDir = path.resolve(dataDir);
@@ -94,6 +110,7 @@ export class OrchestratorStore extends EventEmitter {
       try {
         const raw = fs.readFileSync(file, 'utf8');
         const mission = JSON.parse(raw) as MissionRecord;
+        if (mission.id !== entry.name) continue;
         let mutated = false;
         // Recover stale running states from previous server lifetime
         for (const task of mission.tasks) {
@@ -144,6 +161,63 @@ export class OrchestratorStore extends EventEmitter {
 
   getMission(missionId: string): MissionRecord | undefined {
     return this.missions.get(missionId);
+  }
+
+  get missionCount(): number {
+    return this.missions.size;
+  }
+
+  private hasActiveTask(mission: MissionRecord): boolean {
+    return mission.tasks.some((task) =>
+      this.isTaskActive?.(mission.id, task.id) ||
+      task.status === 'codex_running' || task.status === 'verifying' ||
+      isMissionTaskLockedByLiveProcess(this.dataDir, mission.id, task.id),
+    );
+  }
+
+  deleteMission(missionId: string): boolean {
+    const mission = this.missions.get(missionId);
+    if (!mission || this.hasActiveTask(mission)) return false;
+    const dir = this.missionDir(missionId);
+    if (path.dirname(dir) !== this.missionsDir || path.basename(dir) !== missionId) {
+      throw new Error(`Invalid mission directory: ${missionId}`);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+    for (const file of this.eventCache.keys()) {
+      if (file.startsWith(dir + path.sep)) this.eventCache.delete(file);
+    }
+    return this.missions.delete(missionId);
+  }
+
+  pruneCompletedMissions(options: PruneMissionOptions = {}): string[] {
+    const configured = process.env.AGY_CODEX_MAX_MISSIONS?.trim();
+    const limit = options.keepCount ?? (configured ? Number(configured) : 60);
+    const keep = options.deleteAllCompleted ? 0 : Number.isSafeInteger(limit) && limit >= 0 ? limit : 60;
+    if (this.missions.size <= keep) return [];
+
+    const candidates = Array.from(this.missions.values()).filter((mission) =>
+      (mission.status === 'completed' || mission.status === 'cancelled') &&
+      (options.workspacePath === undefined || path.relative(options.workspacePath, mission.workspacePath) === ''),
+    );
+    if (candidates.length <= keep) return [];
+    // Prefer the most recently inserted mission when timestamps tie.
+    candidates.reverse().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const deletedIds: string[] = [];
+    let retained = 0;
+    for (const mission of candidates) {
+      if (retained < keep) {
+        if (!this.hasActiveTask(mission)) retained++;
+        continue;
+      }
+      // Another server can reopen a mission and release its lock before this sweep.
+      const file = this.missionFile(mission.id);
+      if (fs.existsSync(file)) {
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as MissionRecord;
+        if (saved.status !== mission.status || saved.updatedAt !== mission.updatedAt) continue;
+      }
+      if (this.deleteMission(mission.id)) deletedIds.push(mission.id);
+    }
+    return deletedIds;
   }
 
   getLatestMission(workspacePath?: string): MissionRecord | undefined {
@@ -220,58 +294,82 @@ export class OrchestratorStore extends EventEmitter {
 
   appendEvent(eventsFile: string, event: TimelineEvent): void {
     fs.mkdirSync(path.dirname(eventsFile), { recursive: true });
-    fs.appendFileSync(eventsFile, JSON.stringify(event) + '\n', 'utf8');
+    const cached = this.eventCache.has(eventsFile) ? this.cachedEvents(eventsFile) : undefined;
+    const line = (cached?.partial ? '\n' : '') + JSON.stringify(event) + '\n';
+    fs.appendFileSync(eventsFile, line, 'utf8');
+    if (cached) {
+      const { size, mtimeMs, ino } = fs.statSync(eventsFile);
+      // An intervening external append must be consumed on the next read too.
+      if (ino === cached.ino && size === cached.size + Buffer.byteLength(line)) {
+        cached.events.push(event);
+        cached.partial = undefined;
+        cached.size = size;
+        cached.mtimeMs = mtimeMs;
+      }
+    }
     this.emit('event:appended', { eventsFile, event });
   }
 
-  readEvents(eventsFile: string, offset = 0, limit = 500): { events: TimelineEvent[]; total: number } {
-    if (!eventsFile || !fs.existsSync(eventsFile)) {
-      return { events: [], total: 0 };
-    }
-    const raw = fs.readFileSync(eventsFile, 'utf8');
-    const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
-    const total = lines.length;
-    const slice = lines.slice(Math.max(0, offset), Math.max(0, offset) + limit);
-    const events: TimelineEvent[] = [];
-    for (const line of slice) {
+  private cachedEvents(file: string): EventCacheEntry | undefined {
+    const stat = file && fs.statSync(file, { throwIfNoEntry: false });
+    const cached = this.eventCache.get(file);
+    this.eventCache.delete(file);
+    if (!stat) return undefined;
+    const { size, mtimeMs, ino } = stat;
+    const sameFile = cached && cached.ino === ino;
+    const growing = sameFile && size > cached.size;
+    const unchanged = sameFile && size === cached.size && mtimeMs === cached.mtimeMs;
+    const entry: EventCacheEntry = growing || unchanged ? cached : { size: 0, mtimeMs, ino, events: [] };
+    if (size > entry.size) {
+      const bytes = Buffer.allocUnsafe(size - entry.size);
+      const fd = fs.openSync(file, 'r');
       try {
-        events.push(JSON.parse(line) as TimelineEvent);
-      } catch {
-        // skip malformed line
+        let offset = 0;
+        while (offset < bytes.length) {
+          const n = fs.readSync(fd, bytes, offset, bytes.length - offset, entry.size + offset);
+          if (!n) throw new Error('Event log truncated during read.');
+          offset += n;
+        }
+      } finally {
+        fs.closeSync(fd);
       }
+
+      // Reparse an unterminated last line, including a possible split UTF-8 character.
+      const data = entry.partial ? Buffer.concat([entry.partial, bytes]) : bytes;
+      if (entry.partial?.toString().trim()) entry.events.pop();
+      const start = data.lastIndexOf(10) + 1;
+      entry.partial = start < data.length ? Buffer.from(data.subarray(start)) : undefined;
+      for (const line of data.toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          entry.events.push(JSON.parse(line) as TimelineEvent);
+        } catch {
+          entry.events.push(undefined);
+        }
+      }
+      entry.size = size;
+      entry.mtimeMs = mtimeMs;
     }
-    return { events, total };
+    this.eventCache.set(file, entry);
+    if (this.eventCache.size > 20) this.eventCache.delete(this.eventCache.keys().next().value!);
+    return entry;
+  }
+
+  readEvents(eventsFile: string, offset = 0, limit = 500): { events: TimelineEvent[]; total: number } {
+    const lines = this.cachedEvents(eventsFile)?.events ?? [];
+    const start = Math.max(0, offset);
+    const events = lines.slice(start, start + limit).filter((event) => event !== undefined);
+    return { events, total: lines.length };
   }
 
   readTailEvents(eventsFile: string, tailCount = 120): { events: TimelineEvent[]; total: number } {
-    if (!eventsFile || !fs.existsSync(eventsFile)) {
-      return { events: [], total: 0 };
-    }
-    const raw = fs.readFileSync(eventsFile, 'utf8');
-    const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
-    const total = lines.length;
-    const start = Math.max(0, total - tailCount);
-    const events: TimelineEvent[] = [];
-    for (const line of lines.slice(start)) {
-      try {
-        events.push(JSON.parse(line) as TimelineEvent);
-      } catch {
-        // skip malformed line
-      }
-    }
-    return { events, total };
+    const lines = this.cachedEvents(eventsFile)?.events ?? [];
+    const events = lines.slice(Math.max(0, lines.length - tailCount)).filter((event) => event !== undefined);
+    return { events, total: lines.length };
   }
 
   countEvents(eventsFile: string): number {
-    if (!eventsFile || !fs.existsSync(eventsFile)) {
-      return 0;
-    }
-    const raw = fs.readFileSync(eventsFile, 'utf8');
-    let count = 0;
-    for (const line of raw.split(/\r?\n/)) {
-      if (line.trim().length > 0) count++;
-    }
-    return count;
+    return this.cachedEvents(eventsFile)?.events.length ?? 0;
   }
 
   writeDiffPatch(diffFile: string, patchText: string): void {

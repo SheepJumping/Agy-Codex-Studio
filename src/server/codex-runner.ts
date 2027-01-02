@@ -5,7 +5,7 @@ import path from 'node:path';
 import { captureGitBaseline, collectGitEvidence, killProcessTree, type GitBaseline } from './git-evidence.js';
 import { CODEX_REPORT_SCHEMA } from './prompts.js';
 import { extractSubagentCollabUpdate, SubagentRolloutTracker, type SubagentCollabUpdate } from './subagent-tracker.js';
-import { resolveCodexHomeDir } from './codex-discovery.js';
+import { inspectCodexEnvironment, resolveCodexHomeDir } from './codex-discovery.js';
 import { makeId, type OrchestratorStore } from './store.js';
 import { acquireWorkspaceLock, type WorkspaceLockHandle } from './workspace-lock.js';
 import type {
@@ -75,6 +75,26 @@ function truncateText(text: string, maxLen = 1500): string {
 function shortOneLine(text: string, maxLen = 90): string {
   const clean = text.replace(/\s+/g, ' ').trim();
   return clean.length <= maxLen ? clean : clean.slice(0, maxLen - 1) + '…';
+}
+
+export function cleanCommandDisplay(raw: string): string {
+  let command = raw.trim().replace(/\s+/g, ' ');
+  while (command) {
+    // Keep independently quoted executables and arguments intact.
+    if (/^(["']).*\1$/.test(command) && !/^(?:"[^"]+"|'[^']+') /.test(command)) {
+      command = command.slice(1, -1).trim();
+      continue;
+    }
+    const shell = /^(?:& )?["']?(?:(?:[a-z]:[\\/][^"']*?|[^\s"']*)[\\/])?(powershell|pwsh|cmd|bash|sh)(?:\.exe)?["']? (.+)$/i.exec(command);
+    if (!shell) break;
+    const [, name, args] = shell;
+    const prefix = /^p/i.test(name)
+      ? /^(?:-(?:NoProfile|NoLogo|NonInteractive|ExecutionPolicy ["']?[\w-]+["']?) )*-(?:Command|c) /i
+      : /^cmd$/i.test(name) ? /^(?:\/[ds] )*\/c /i : /^-l?c /;
+    if (!prefix.test(args)) break;
+    command = args.replace(prefix, '');
+  }
+  return command;
 }
 
 export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
@@ -185,13 +205,17 @@ export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
 
   if (type === 'turn.failed' || type === 'error') {
     const errObj = obj.error as Record<string, unknown> | string | undefined;
-    const message =
+    const errorCode = (typeof errObj === 'object' && errObj !== null ? errObj.code : undefined) ?? obj.code;
+    const errorText =
       (typeof obj.message === 'string' && obj.message) ||
       (typeof errObj === 'string' ? errObj : undefined) ||
       (typeof errObj === 'object' && errObj !== null && typeof errObj.message === 'string'
         ? errObj.message
         : undefined) ||
       JSON.stringify(obj);
+    const message = errorCode === 'model_not_found' && !errorText.includes(errorCode)
+      ? `${errorCode}: ${errorText}`
+      : errorText;
     return {
       currentActivity: `Error: ${shortOneLine(message, 60)}`,
       errorMessage: message,
@@ -212,9 +236,10 @@ export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
     const itemType = typeof item.type === 'string' ? item.type : 'unknown';
 
     if (itemType === 'command_execution' || itemType === 'local_shell_call') {
-      const cmd =
+      const rawCommand =
         (typeof item.command === 'string' && item.command) ||
         (Array.isArray(item.command) ? item.command.join(' ') : '(shell command)');
+      const cmd = cleanCommandDisplay(rawCommand);
       const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
       const output =
         (typeof item.aggregated_output === 'string' && item.aggregated_output) ||
@@ -230,9 +255,9 @@ export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
             actor: 'codex',
             kind: 'command',
             title: `Run: ${shortOneLine(cmd, 110)}`,
-            detail: cmd,
+            detail: rawCommand,
             status: 'running',
-            meta: { command: cmd, phase: 'started' },
+            meta: { command: rawCommand, phase: 'started' },
           },
         };
       }
@@ -248,9 +273,9 @@ export function parseCodexJsonLine(rawLine: string): ParsedCodexEvent | null {
             actor: 'codex',
             kind: 'command',
             title: `${ok ? 'Ran' : 'Failed'} (exit ${exitCode ?? '?'}): ${shortOneLine(cmd, 95)}`,
-            detail: output ? truncateText(output, 2000) : cmd,
+            detail: output ? truncateText(output, 2000) : rawCommand,
             status: ok ? 'ok' : 'error',
-            meta: { command: cmd, exitCode, phase: 'completed' },
+            meta: { command: rawCommand, exitCode, phase: 'completed' },
           },
         };
       }
@@ -490,9 +515,19 @@ function looksLikeSchemaError(text: string): boolean {
   );
 }
 
+function isModelUnavailableError(text: string): boolean {
+  return (
+    (/\b404\b/.test(text) && /not found/i.test(text)) ||
+    /model_not_found|unsupported model/i.test(text) ||
+    // Keep session and output-schema incompatibilities eligible for their own fallback.
+    /\b(?:model|gpt-[\w.-]+|codex-[\w.-]+)\b[^\r\n]*?\b(?:not found|is not supported|does not exist)\b/i.test(text) ||
+    /^(?:is not supported|does not exist)\b/im.test(text.trim())
+  );
+}
+
 export function isNonRetryableResumeError(text: string): boolean {
   if (!text) return false;
-  if (parseRateLimitReset(text)) return true;
+  if (isModelUnavailableError(text) || parseRateLimitReset(text)) return true;
   const lower = text.toLowerCase();
   return (
     /\b(401|403|429|502|503|504)\b/.test(lower) ||
@@ -594,6 +629,8 @@ export class CodexRunner {
     }
     if (profile.baseUrl) {
       env.OPENAI_BASE_URL = profile.baseUrl;
+    } else if (profile.providerType === 'official') {
+      delete env.OPENAI_BASE_URL;
     }
     if (profile.apiKeyEnv) {
       const resolvedKey = process.env[profile.apiKeyEnv];
@@ -751,6 +788,7 @@ export class CodexRunner {
       throw err;
     }
 
+    const startedAt = nowIso();
     const round: RoundRecord = {
       roundNumber,
       mode: effectiveMode,
@@ -767,7 +805,8 @@ export class CodexRunner {
         reasoningEffort: effectiveEffort,
         sandboxMode: opts.sandboxMode,
         useOutputSchema: opts.profile.useOutputSchema,
-        startedAt: nowIso(),
+        startedAt,
+        lastActivityAt: startedAt,
         currentActivity: 'Launching Codex CLI…',
       },
       evidence: {
@@ -936,7 +975,8 @@ export class CodexRunner {
     let stdoutBuffer = '';
     let stderrAccum = '';
     let saveThrottleTimer: NodeJS.Timeout | null = null;
-    const scheduleSave = () => {
+    const recordActivity = () => {
+      round.codexRun.lastActivityAt = nowIso();
       if (saveThrottleTimer) return;
       saveThrottleTimer = setTimeout(() => {
         saveThrottleTimer = null;
@@ -947,7 +987,7 @@ export class CodexRunner {
       codexHome: resolveCodexHomeDir(profile.codexHome),
       onUpdate: (subagents: CodexSubagentState[]) => {
         round.codexRun.subagents = subagents;
-        scheduleSave();
+        recordActivity();
       },
     });
     this.subagentTrackers.set(key, tracker);
@@ -1010,10 +1050,10 @@ export class CodexRunner {
         tracker.applyCollabUpdate(parsed.subagentUpdate);
         round.codexRun.subagents = tracker.getSnapshot();
       }
-      scheduleSave();
     };
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      recordActivity();
       stdoutBuffer += chunk.toString('utf8');
       let nl = stdoutBuffer.indexOf('\n');
       while (nl >= 0) {
@@ -1050,15 +1090,15 @@ export class CodexRunner {
       if (attemptSettled) return;
       attemptSettled = true;
 
+      if (stdoutBuffer.trim()) {
+        handleParsedLine(stdoutBuffer);
+        stdoutBuffer = '';
+      }
       tracker.stop();
       this.subagentTrackers.delete(key);
       if (saveThrottleTimer) {
         clearTimeout(saveThrottleTimer);
         saveThrottleTimer = null;
-      }
-      if (stdoutBuffer.trim()) {
-        handleParsedLine(stdoutBuffer);
-        stdoutBuffer = '';
       }
 
       this.activeProcesses.delete(key);
@@ -1068,7 +1108,10 @@ export class CodexRunner {
       const combinedError = [spawnErr?.message, round.codexRun.error, stderrAccum].filter(Boolean).join('\n');
 
       // Automatic Relay Compatibility Fallback #1: `--output-schema` rejected by provider
-      if (!wasCancelled && failed && useOutputSchema && !ctx.attemptedSchemaFallback && looksLikeSchemaError(combinedError)) {
+      if (
+        !wasCancelled && failed && useOutputSchema && !ctx.attemptedSchemaFallback &&
+        looksLikeSchemaError(combinedError) && !isModelUnavailableError(combinedError)
+      ) {
         round.codexRun.fallbackTriggered = 'disabled_output_schema';
         this.store.appendEvent(eventsFile, {
           id: makeId('evt'),
@@ -1084,7 +1127,7 @@ export class CodexRunner {
       }
 
       // Automatic Relay Compatibility Fallback #2: `codex exec resume` failed -> fresh retry
-      // ONLY for session/resume incompatibilities; skip on rate-limit, auth, quota, or network failures
+      // ONLY for session/resume incompatibilities; skip on model, rate-limit, auth, quota, or network failures
       // so we never double-burn full-context tokens or wipe a resumable session.
       if (
         !wasCancelled &&
@@ -1100,7 +1143,7 @@ export class CodexRunner {
             ts: nowIso(),
             actor: 'system',
             kind: 'status',
-            title: 'Skipped fresh_retry fallback: non-retryable rate-limit, auth, or network error (session preserved)',
+            title: 'Skipped fresh_retry fallback: non-retryable error (session preserved)',
             detail: truncateText(combinedError, 600),
             status: 'warn',
           });
@@ -1170,6 +1213,7 @@ export class CodexRunner {
         round.codexRun.status = 'cancelled';
         round.codexRun.currentActivity = 'Cancelled';
         task.status = 'cancelled';
+        mission.status = 'cancelled';
         mission.brainState = {
           phase: 'waiting_user',
           message: `Codex Round ${round.roundNumber} was cancelled.`,
@@ -1183,6 +1227,12 @@ export class CodexRunner {
           round.codexRun.error ||
           stderrAccum.trim().slice(-1000) ||
           (exitCode === null ? 'Codex exited without an exit code.' : `Codex exited with code ${exitCode}`);
+        if (isModelUnavailableError(round.codexRun.error)) {
+          const models = inspectCodexEnvironment(profile.codexHome).cachedModels.slice(0, 6);
+          if (models.length) {
+            round.codexRun.error += `\nHint: available cached models: ${models.map((m) => m.id).join(', ')}`;
+          }
+        }
         const resetAt = parseRateLimitReset(round.codexRun.error);
         if (resetAt) {
           round.codexRun.limitedUntil = resetAt;

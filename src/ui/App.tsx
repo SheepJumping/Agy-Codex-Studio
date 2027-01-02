@@ -4,7 +4,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import { CaretDown, Check, Clock, Coins, FolderSimple, Sparkle } from '@phosphor-icons/react';
+import { CaretDown, Check, Clock, Coins, FolderSimple, Sparkle, Trash } from '@phosphor-icons/react';
 import { z } from 'zod';
 import { DualAgentHeader } from './components/DualAgentHeader';
 import { HumanControls } from './components/HumanControls';
@@ -21,6 +21,91 @@ function toFileUri(workspacePath: string, relativePath: string): string {
   return (
     (joined.startsWith('/') ? 'file://' : 'file:///') +
     encodeURI(joined).replaceAll('#', '%23').replaceAll('?', '%3F')
+  );
+}
+
+type DeleteRequest = { missionId: string } | { pruneCompleted: true; workspacePath?: string };
+type MissionItem = DashboardSnapshot['missions'][number];
+
+function canDelete(item: MissionItem) {
+  return item.status === 'completed' || item.status === 'cancelled';
+}
+
+function folderName(path: string) {
+  return path.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || path;
+}
+
+function MissionMenu({ missions, selected, busy, onSelect, onDelete }: {
+  missions: MissionItem[];
+  selected?: MissionItem;
+  busy: boolean;
+  onSelect: (id: string) => void;
+  onDelete: (request: DeleteRequest) => void;
+}) {
+  const [projectOnly, setProjectOnly] = useState(false);
+  const [search, setSearch] = useState('');
+  const [confirmation, setConfirmation] = useState<string>();
+  const workspacePath = projectOnly ? selected?.workspacePath : undefined;
+  const query = missions.length > 5 ? search.trim().toLowerCase() : '';
+  const filtered = missions.filter((item) =>
+    (!projectOnly || item.workspacePath.toLowerCase() === workspacePath?.toLowerCase()) &&
+    (!query || item.title.toLowerCase().includes(query) || folderName(item.workspacePath).toLowerCase().includes(query)),
+  );
+  // The server can prune a workspace or all missions, never a search result.
+  const candidates = query ? [] : filtered.filter(canDelete);
+  const scope = JSON.stringify([workspacePath, ...candidates.map((item) => item.id)]);
+  const confirming = confirmation === scope;
+
+  useEffect(() => {
+    if (!confirmation) return;
+    const timer = setTimeout(() => setConfirmation(undefined), 3000);
+    return () => clearTimeout(timer);
+  }, [confirmation]);
+
+  return (
+    <div className="mission-menu" role="group" aria-label="任务列表">
+      <div className="mission-tools">
+        <div className="mission-scope">
+          <button type="button" aria-pressed={!projectOnly} onClick={() => { setProjectOnly(false); setConfirmation(undefined); }}>全部</button>
+          <button type="button" aria-pressed={projectOnly} disabled={!selected} onClick={() => { setProjectOnly(true); setConfirmation(undefined); }}>当前项目</button>
+        </div>
+        {missions.length > 5 && <input type="search" aria-label="搜索任务或目录" placeholder="搜索任务或目录"
+          value={search} onChange={(event) => { setSearch(event.target.value); setConfirmation(undefined); }} />}
+        {candidates.length > 0 && <button type="button" className="mission-prune" disabled={busy}
+          data-confirming={confirming} title="清理此范围内已完成和已中止的任务"
+          onClick={() => {
+            if (!confirming) return setConfirmation(scope);
+            setConfirmation(undefined);
+            onDelete({ pruneCompleted: true, workspacePath });
+          }}>
+          {confirming ? `确认清理 ${candidates.length} 条` : '清理已完成'}
+        </button>}
+      </div>
+      {filtered.length === 0 && <div className="mission-empty muted">没有匹配的任务</div>}
+      {filtered.map((item) => {
+        const current = item.id === selected?.id;
+        const statusLabel = item.status === 'completed' ? '已完成' : item.status === 'cancelled' ? '已中止' : item.status === 'needs_human' ? '待确认' : '进行中';
+        const stamp = formatMissionTimestamp(item.updatedAt);
+        const timePrefix = item.status === 'completed' ? '完成于' : item.status === 'cancelled' ? '中止于' : '更新于';
+        return <div className="mission-row" key={item.id}>
+          <button type="button" aria-current={current} className={`mission-option ${current ? 'selected' : ''}`}
+            disabled={busy} onClick={() => onSelect(item.id)}>
+            <span className="mission-option-main"><strong>{item.title}</strong>{current && <Check size={16} weight="bold" aria-hidden="true" />}</span>
+            <span className="mission-option-meta">
+              <span className={`mission-status ${item.status}`}><i />{statusLabel}</span>
+              <span className="mission-steps">{item.completedTasks}/{item.totalTasks} 步</span>
+              <span className="mission-folder" title={item.workspacePath}>{folderName(item.workspacePath)}</span>
+              {stamp && <time className="mission-time" dateTime={item.updatedAt} title={`${timePrefix} ${stamp.full}`}>{stamp.short}</time>}
+            </span>
+          </button>
+          {canDelete(item) && <button type="button" className="mission-delete" disabled={busy}
+            aria-label={`删除任务「${item.title}」`} title="删除任务"
+            onClick={(event) => { event.stopPropagation(); setConfirmation(undefined); onDelete({ missionId: item.id }); }}>
+            <Trash size={15} aria-hidden="true" />
+          </button>}
+        </div>;
+      })}
+    </div>
   );
 }
 
@@ -70,7 +155,7 @@ export function App() {
   }, [callTool, selectedId]);
 
   useEffect(() => {
-    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.1.1' }, {});
+    const app = new McpApp({ name: 'Agy-Codex-Studio', version: '1.2.0' }, {});
     appRef.current = app;
 
     app.ontoolinput = ({ arguments: args }) => {
@@ -115,7 +200,7 @@ export function App() {
   const missionId = mission?.id;
   const activeTask = mission?.tasks.find((t) => t.id === mission.activeTaskId) ?? mission?.tasks.at(-1);
   const running = activeTask?.status === 'codex_running' || ['starting', 'running', 'collecting_evidence'].includes(activeTask?.rounds.at(-1)?.codexRun.status ?? '');
-  const isLive = running || activeTask?.status === 'verifying';
+  const isLive = mission?.status === 'running' || running || activeTask?.status === 'verifying';
   const currentSelection = selection?.missionId === missionId ? selection : undefined;
   const selectedTask = mission?.tasks.find((t) => t.id === currentSelection?.taskId) ?? activeTask;
   const selectedTaskId = selectedTask?.id;
@@ -160,17 +245,33 @@ export function App() {
   );
   const environment = [providerDisplayName, modelDisplay, effortDisplay].filter(Boolean).join(' · ');
 
+  const pollTarget = useRef<typeof refresh | null>(null);
   useEffect(() => {
     if (!connected) return;
-    let cancelled = false;
+    const interval = isLive ? 1500 : 10000;
     let timer: ReturnType<typeof setTimeout>;
-    async function tick() {
-      await refresh();
-      if (!cancelled) timer = setTimeout(tick, isLive ? 1200 : 3500);
+    let generation = 0;
+    function syncVisibility(event?: Event) {
+      clearTimeout(timer);
+      const current = ++generation;
+      if (document.visibilityState === 'hidden') return;
+      async function tick() {
+        await refresh();
+        if (current === generation) timer = setTimeout(tick, interval);
+      }
+      // A status change only reschedules the next poll. Selection and visibility need fresh data.
+      if (event || pollTarget.current !== refresh) {
+        pollTarget.current = refresh;
+        void tick();
+      } else {
+        timer = setTimeout(tick, interval);
+      }
     }
-    void tick();
+    document.addEventListener('visibilitychange', syncVisibility);
+    syncVisibility();
     return () => {
-      cancelled = true;
+      document.removeEventListener('visibilitychange', syncVisibility);
+      generation++;
       reqSeqRef.current++;
       clearTimeout(timer);
     };
@@ -215,6 +316,35 @@ export function App() {
       return false;
     } finally {
       await refresh();
+      setBusy(false);
+    }
+  }
+
+  async function deleteMissions(request: DeleteRequest) {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await callTool('app_delete_mission', request);
+      const next = result.snapshot as DashboardSnapshot;
+      const keepSelected = next.missions.some((item) => item.id === missionId);
+      reqSeqRef.current++;
+      // Deletion returns the latest mission even when a different one was selected.
+      if (keepSelected && next.activeMission?.id !== missionId) {
+        setSnapshot((prev) => prev && { ...prev, missions: next.missions });
+        setSelectedId(missionId);
+      } else {
+        setSnapshot(next);
+        setSelectedId(next.activeMission?.id);
+      }
+      if (!keepSelected) {
+        setSelection(undefined);
+        setInspectedStep(undefined);
+      }
+      if (!next.missions.length) setMissionMenuOpen(false);
+      setSyncError(undefined);
+    } catch (err) {
+      setError(`删除任务失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
       setBusy(false);
     }
   }
@@ -268,32 +398,21 @@ export function App() {
           <span className="brand-title">Agy-Codex-Studio</span>
           {snapshot && snapshot.missions.length > 0 && (
             <div className="mission-picker" ref={missionPickerRef}>
-              <button type="button" className="mission-trigger" aria-label="切换任务" aria-haspopup="listbox"
+              <button type="button" className="mission-trigger" aria-label="切换任务"
                 aria-expanded={missionMenuOpen} disabled={busy} onClick={() => setMissionMenuOpen((open) => !open)}>
                 <span className={`dot mission-live-dot ${activeSummary?.status ?? ''} ${activeSummary?.status === 'running' ? 'pulse' : ''}`} />
                 <span className="mission-trigger-title" title={activeSummary?.title}>{activeSummary?.title ?? '选择任务'}</span>
                 <span className="mission-trigger-count">{activeSummary ? `${activeSummary.completedTasks}/${activeSummary.totalTasks}` : ''}</span>
                 <CaretDown className={missionMenuOpen ? 'mission-caret open' : 'mission-caret'} size={14} weight="bold" />
               </button>
-              {missionMenuOpen && <div className="mission-menu" role="listbox" aria-label="任务列表">
-                {snapshot.missions.map((item) => {
-                  const selected = item.id === (selectedId ?? missionId);
-                  const statusLabel = item.status === 'completed' ? '已完成' : item.status === 'cancelled' ? '已中止' : item.status === 'needs_human' ? '待确认' : '进行中';
-                  const folder = item.workspacePath.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).at(-1) || item.workspacePath;
-                  const stamp = formatMissionTimestamp(item.updatedAt);
-                  const timePrefix = item.status === 'completed' ? '完成于' : item.status === 'cancelled' ? '中止于' : '更新于';
-                  return <button key={item.id} type="button" role="option" aria-selected={selected} className={`mission-option ${selected ? 'selected' : ''}`}
-                    onClick={() => { setSelectedId(item.id); setSelection(undefined); setInspectedStep(undefined); setError(undefined); setMissionMenuOpen(false); }}>
-                    <span className="mission-option-main"><strong>{item.title}</strong>{selected && <Check size={16} weight="bold" aria-hidden="true" />}</span>
-                    <span className="mission-option-meta">
-                      <span className={`mission-status ${item.status}`}><i />{statusLabel}</span>
-                      <span className="mission-steps">{item.completedTasks}/{item.totalTasks} 步</span>
-                      <span className="mission-folder" title={item.workspacePath}>{folder}</span>
-                      {stamp && <time className="mission-time" dateTime={item.updatedAt} title={`${timePrefix} ${stamp.full}`}>{stamp.short}</time>}
-                    </span>
-                  </button>;
-                })}
-              </div>}
+              {missionMenuOpen && <MissionMenu missions={snapshot.missions} selected={activeSummary} busy={busy}
+                onDelete={deleteMissions} onSelect={(id) => {
+                  setSelectedId(id);
+                  setSelection(undefined);
+                  setInspectedStep(undefined);
+                  setError(undefined);
+                  setMissionMenuOpen(false);
+                }} />}
             </div>
           )}
         </div>
